@@ -84,6 +84,10 @@ def project(candidate: dict) -> dict:
     out["zones"] = zones
     out["advisory_projection"] = True
     out["projection_skipped"] = skipped
+    # The app does not use these diagnostic inventories; keeping them doubles the
+    # download and made the emulator reload path ANR on the 3.3 MB v6 payload.
+    out.pop("geometry_inventory", None)
+    out.pop("certificate_inventory", None)
     return out
 
 

@@ -328,7 +328,7 @@ def _validate_candidate(candidate: dict[str, Any], previous_version: str | None 
 
 def _canonical_bytes(value: Any) -> bytes:
     """Serialize JSON deterministically with Unicode preserved and a final newline."""
-    return (json.dumps(value, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode("utf-8")
+    return (json.dumps(value, ensure_ascii=False, separators=(",", ":"), allow_nan=False) + "\n").encode("utf-8")
 
 
 def build_artifacts(candidate: dict[str, Any], previous_version: str | None = None, allow_empty_legacy: bool = False) -> tuple[bytes, bytes, dict[str, Any]]:
