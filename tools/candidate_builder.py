@@ -590,6 +590,7 @@ def _direction_record(
     geometry: dict[str, Any] | None,
     issues: list[str],
     certificate: dict[str, Any],
+    allow_uncertified_active: bool = False,
 ) -> dict[str, Any]:
     """Build one publisher-compatible directional record with independent gates."""
     source_direction = record["direction"]
@@ -635,10 +636,22 @@ def _direction_record(
     ria_state = "PASS" if source_section.get("ria_alignment") == "OK" else "REVIEW"
     certificate_length = certificate.get("cert_len_m")
     geometry_length = geometry.get("geometry_len_m") if geometry else None
-    if certificate_length is None or geometry_length is None:
+    official_span = (
+        abs(record["end_chainage_m"] - record["start_chainage_m"])
+        if record.get("start_chainage_m") is not None and record.get("end_chainage_m") is not None
+        else None
+    )
+    # The owner-approved advisory gate uses the official table span; the legacy
+    # certificate-gated path keeps its original certificate-length reference.
+    reference_length = (
+        (official_span or certificate_length)
+        if allow_uncertified_active
+        else certificate_length
+    )
+    if reference_length is None or geometry_length is None:
         length_state = "REVIEW"
     else:
-        relative_difference = abs(geometry_length / certificate_length - 1)
+        relative_difference = abs(geometry_length / reference_length - 1)
         length_state = "QUARANTINE" if relative_difference > LENGTH_RELATIVE_TOLERANCE else "PASS"
 
     gates = {"chainage": chainage_state, "ria": ria_state, "length": length_state}
@@ -649,11 +662,18 @@ def _direction_record(
         reasons.extend(source_section.get("reasons", []))
         reasons.append("RIA_ALIGNMENT_UNVERIFIED" if source_section.get("ria_alignment") == "UNVERIFIED" else "RIA_ALIGNMENT_NOT_PASS")
     if length_state != "PASS":
-        reasons.append("CERTIFICATE_LENGTH_UNAVAILABLE" if certificate_length is None else "GEOMETRY_CERTIFICATE_LENGTH_MISMATCH")
+        reasons.append("CERTIFICATE_LENGTH_UNAVAILABLE" if reference_length is None else "GEOMETRY_LENGTH_MISMATCH")
 
     status = official_status
     all_pass = all(value == "PASS" for value in gates.values())
-    if status_conflict or conflict_reasons or any(value == "QUARANTINE" for value in gates.values()):
+    if allow_uncertified_active:
+        # Owner ruling: table + official chainage + KML geometry is enough for an
+        # advisory. Missing geometry/conflicts remain ACTIVE but visibly under
+        # verification; they are never silently presented as verified.
+        release_state = "ACTIVE" if official_status == "CERTIFIED" else "UNDER_VERIFICATION"
+        if release_state == "ACTIVE" and (chainage_state != "PASS" or length_state != "PASS" or conflict_reasons):
+            reasons.append("ACTIVE_UNDER_VERIFICATION")
+    elif status_conflict or conflict_reasons or any(value == "QUARANTINE" for value in gates.values()):
         release_state = "QUARANTINED"
     elif official_status == "PENDING_VERIFICATION":
         release_state = "UNDER_VERIFICATION"
@@ -683,9 +703,10 @@ def _direction_record(
             "ria_alignment": source_section.get("ria_alignment"),
             "geometry_len_m": geometry_length,
             "relative_length_difference": (
-                abs(geometry_length / certificate_length - 1)
-                if geometry_length is not None and certificate_length else None
+                abs(geometry_length / reference_length - 1)
+                if geometry_length is not None and reference_length else None
             ),
+            "official_span_m": official_span,
             "reasons": sorted(set(reasons)),
         },
     }
@@ -701,6 +722,7 @@ def build_candidate(
     verification_sha256: str | None = None,
     kml_sha256: str | None = None,
     certificate_evidence_sha256: str | None = None,
+    allow_uncertified_active: bool = False,
 ) -> dict[str, Any]:
     """Assemble auditable held/active candidate records from verified local evidence."""
     if not isinstance(verification, dict):
@@ -804,6 +826,7 @@ def build_candidate(
                 direction_issues.append("OFFICIAL_DIRECTION_MAPPING_UNPROVEN")
             direction_records[direction_name] = _direction_record(
                 identity, record, direction_name, geometry, direction_issues, certificate,
+                allow_uncertified_active=allow_uncertified_active,
             )
 
         direction_states = [item["release_state"] for item in direction_records.values()]
@@ -818,12 +841,22 @@ def build_candidate(
             section_status = "PASS"
         section_source = identity["section"]
         start_name, end_name = identity["endpoint_labels"]
+        section_verification = "VERIFIED"
+        if allow_uncertified_active and (
+            geometry is None
+            or any(
+                "ACTIVE_UNDER_VERIFICATION" in direction["gate_details"]["reasons"]
+                for direction in direction_records.values()
+            )
+        ):
+            section_verification = "UNDER_VERIFICATION"
         section_output = {
             "section_key": key,
             "road": identity["road_code"] or str(identity["road_label"]),
             "name_bg": f"{start_name} – {end_name}",
             "status": section_status,
             "release_state": section_release,
+            "verification_state": section_verification,
             "span_m": section_source.get("declared_span_m"),
             "geometry_len_m": geometry.get("geometry_len_m") if geometry else None,
             "geometry": geometry,
@@ -942,7 +975,7 @@ def build_candidate(
         "lines": line_inventory,
         "points": parsed["points"],
     }
-    return {
+    result = {
         "schema_version": 1,
         "bundle_version": bundle_version,
         "generated_at": generated_at,
@@ -967,6 +1000,9 @@ def build_candidate(
         "sections": candidate_sections,
         "zones": zones,
     }
+    if allow_uncertified_active:
+        result["advisory_gate"] = "TABLE_CHAINAGE_KML"
+    return result
 
 
 def copy_vertices(vertices: list[list[float]]) -> list[list[float]]:
@@ -982,6 +1018,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--certificate-evidence", type=Path, help="optional Phase 3b certificate evidence JSON")
     parser.add_argument("--output", required=True, type=Path, help="candidate output path (not written unless --write)")
     parser.add_argument("--bundle-version", default="v5", help="schema-1 bundle version (default: v5)")
+    parser.add_argument("--allow-uncertified-active", action="store_true", help="use the owner-approved table + chainage + KML advisory gate")
     parser.add_argument("--write", action="store_true", help="write candidate JSON to --output")
     args = parser.parse_args(argv)
     if args.write and args.output.name.casefold() == "zones.json":
@@ -1002,6 +1039,7 @@ def main(argv: list[str] | None = None) -> int:
             verification_sha256=hashlib.sha256(verification_bytes).hexdigest(),
             kml_sha256=hashlib.sha256(kml_bytes).hexdigest(),
             certificate_evidence_sha256=(hashlib.sha256(certificate_bytes).hexdigest() if certificate_bytes is not None else None),
+            allow_uncertified_active=args.allow_uncertified_active,
         )
         candidate["source"]["paths"].update({
             "verification": str(args.verification),

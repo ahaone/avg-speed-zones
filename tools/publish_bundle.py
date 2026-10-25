@@ -190,7 +190,7 @@ def _direction_is_publishable(direction: dict[str, Any]) -> bool:
     )
 
 
-def _validate_direction(direction: Any, context: str) -> None:
+def _validate_direction(direction: Any, context: str, allow_uncertified_active: bool = False) -> None:
     """Validate direction fields, evidence, enumerations, and release consistency."""
     _require(isinstance(direction, dict), f"{context} must be an object")
     required = {"name_bg", "status", "release_state", "cert_len_m", "cert_url", "cert_sha256", "gates"}
@@ -220,12 +220,13 @@ def _validate_direction(direction: Any, context: str) -> None:
                  f"{context}.gates.{gate_name} has an invalid result")
     if direction["release_state"] == "ACTIVE":
         _require(direction["status"] == "CERTIFIED", f"{context} cannot be ACTIVE unless CERTIFIED")
-        _require(evidence_complete, f"{context} cannot be ACTIVE without certificate evidence")
-        _require(all(gates[name] == "PASS" for name in _GATE_NAMES),
-                 f"{context} cannot be ACTIVE unless all gates PASS")
+        if not allow_uncertified_active:
+            _require(evidence_complete, f"{context} cannot be ACTIVE without certificate evidence")
+            _require(all(gates[name] == "PASS" for name in _GATE_NAMES),
+                     f"{context} cannot be ACTIVE unless all gates PASS")
 
 
-def _validate_section(section: Any, index: int) -> set[str]:
+def _validate_section(section: Any, index: int, allow_uncertified_active: bool = False) -> set[str]:
     """Validate section identity and one or two directional records."""
     prefix = f"sections[{index}]"
     _require(isinstance(section, dict), f"{prefix} must be an object")
@@ -239,7 +240,7 @@ def _validate_section(section: Any, index: int) -> set[str]:
              f"{prefix}.directions must contain forward/reverse direction records")
     direction_ids = set(directions)
     for direction_name, direction in directions.items():
-        _validate_direction(direction, f"{prefix}.directions.{direction_name}")
+        _validate_direction(direction, f"{prefix}.directions.{direction_name}", allow_uncertified_active)
     if direction_ids != {"forward", "reverse"}:
         only = next(iter(directions.values()))
         _require(only["release_state"] in {"UNDER_VERIFICATION", "QUARANTINED"},
@@ -300,9 +301,10 @@ def _validate_candidate(candidate: dict[str, Any], previous_version: str | None 
     section_ids: set[str] = set()
     sections_by_key: dict[str, dict[str, Any]] = {}
     advisory_projection = candidate.get("advisory_projection") is True
+    allow_uncertified_active = candidate.get("advisory_gate") == "TABLE_CHAINAGE_KML"
     if sections is not None:
         for index, section in enumerate(sections):
-            _validate_section(section, index)
+            _validate_section(section, index, allow_uncertified_active)
             key = section["section_key"]
             _require(key not in section_ids, f"duplicate section_key: {key}")
             section_ids.add(key)
