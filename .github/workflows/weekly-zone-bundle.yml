@@ -99,7 +99,7 @@ jobs:
 
       - name: No-change summary
         if: steps.diff.outputs.changed == 'false'
-        run: echo "MyMaps content unchanged — bundle stays as published (no commit)."
+        run: echo "MyMaps content unchanged — bundle stays as published (zones.json unchanged; no bundle commit)."
 
       - name: Record no-change heartbeat
         if: steps.diff.outputs.changed == 'false'
