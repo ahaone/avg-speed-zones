@@ -1,14 +1,19 @@
 name: weekly-zone-bundle
 
 # Weekly regeneration of zones.json from the live Google MyMaps KML.
-# Publishes ONLY when the zone content actually changed (no-change runs commit only a
-# heartbeat and leave zones.json untouched, so phones see no update). Runs on GitHub's
-# free public-repo minutes — no local machine needed.
+# A heartbeat commit resets GitHub's 60-day clock on every run; the bundle is
+# published only when zone content actually changes.
+# Runs on GitHub's free public-repo minutes — no local machine needed.
 
 on:
   schedule:
     - cron: "17 3 * * 1"   # Mondays at 03:17 UTC (scheduled; GitHub may start later)
-  workflow_dispatch: {}   # manual run button, for testing
+  workflow_dispatch:
+    inputs:
+      allow_shrink:
+        description: "Allow publishing despite >20% zone drop (never bypasses zero zones)"
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -24,6 +29,20 @@ jobs:
     steps:
       - name: Check out bundle repo
         uses: actions/checkout@v4
+        with:
+          ref: ${{ github.ref }}
+
+      - name: Heartbeat (resets GitHub's 60-day clock)
+        id: heartbeat
+        continue-on-error: true
+        run: |
+          mkdir -p .github
+          date -u '+%Y-%m-%dT%H:%M:%SZ' > .github/last-run.txt
+          git config user.name "zones-bot"
+          git config user.email "bot@avg-speed.local"
+          git add .github/last-run.txt
+          git commit -m "chore: weekly heartbeat $(date -u +%F)"
+          git push
 
       - name: Set up Python
         uses: actions/setup-python@v5
@@ -35,7 +54,7 @@ jobs:
           curl -sL --max-time 60 \
             "https://www.google.com/maps/d/kml?mid=1bydr93x-u18Oz3lm7ngmWhVTgsP2Eys&force=kml" \
             -o latest.kml
-          mkdir -p kml && unzip -o -q latest.kml -d kml
+          mkdir -p kml && unzip -DD -o -q latest.kml -d kml
           test -s kml/doc.kml || { echo "::error::KML fetch failed"; exit 1; }
 
       - name: Regenerate zones.json
@@ -56,30 +75,43 @@ jobs:
           EOF
 
       - name: Collapse guard (zone count)
-        if: steps.diff.outputs.changed == 'true'
+        id: guard
+        env:
+          ALLOW_SHRINK: ${{ inputs.allow_shrink }}
+          CHANGED: ${{ steps.diff.outputs.changed }}
+        if: always()
         run: |
-          if [ ! -f zones.json ]; then
-            echo "No previous zones.json — skipping collapse guard."
-            exit 0
-          fi
-          python3 - <<'PY'
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
           import json
+          import os
           import sys
 
-          old_count = len(json.load(open("zones.json", encoding="utf-8")).get("zones", []))
-          new_count = len(json.load(open("zones-new.json", encoding="utf-8")).get("zones", []))
-          print(f"zone count guard: old={old_count} new={new_count}")
-          if new_count == 0 or new_count < old_count * 0.8:
-              print(
-                  f"::error::zone count collapsed from {old_count} to {new_count} "
-                  f"(new must be > 0 and >= 80% of previous); refusing to publish",
-                  flush=True,
-              )
+          blocked = False
+          old_count = 0
+          new_count = 0
+          if os.path.isfile("zones.json"):
+              with open("zones.json", encoding="utf-8") as source:
+                  old_count = len(json.load(source).get("zones", []))
+          if os.path.isfile("zones-new.json"):
+              with open("zones-new.json", encoding="utf-8") as source:
+                  new_count = len(json.load(source).get("zones", []))
+          print(f"old={old_count}")
+          print(f"new={new_count}")
+          changed = os.environ.get("CHANGED") == "true"
+          if changed and (new_count == 0 or (new_count < old_count * 0.8 and os.environ.get("ALLOW_SHRINK") != "true")):
+              blocked = True
+              if new_count == 0:
+                  reason = "new zone count is zero"
+              else:
+                  reason = "zone count collapsed by more than 20%"
+              print(f"::error::{reason}: old={old_count} new={new_count}; refusing to publish")
+          print(f"blocked={str(blocked).lower()}")
+          if blocked:
               sys.exit(1)
           PY
 
       - name: Bump bundle_version and publish
-        if: steps.diff.outputs.changed == 'true'
+        if: steps.diff.outputs.changed == 'true' && steps.guard.outputs.blocked != 'true'
         run: |
           python3 - <<'EOF'
           import json, re
@@ -101,17 +133,6 @@ jobs:
         if: steps.diff.outputs.changed == 'false'
         run: echo "MyMaps content unchanged — bundle stays as published (zones.json unchanged; no bundle commit)."
 
-      - name: Record no-change heartbeat
-        if: steps.diff.outputs.changed == 'false'
-        run: |
-          mkdir -p .github
-          date -u '+%Y-%m-%dT%H:%M:%SZ' > .github/last-run.txt
-          git config user.name "zones-bot"
-          git config user.email "bot@avg-speed.local"
-          git add .github/last-run.txt
-          git commit -m "chore: weekly zone bundle no-change heartbeat $(date -u '+%Y-%m-%d')"
-          git push
-
       - name: Notify Telegram
         if: always()
         env:
@@ -120,6 +141,10 @@ jobs:
           CHANGED: ${{ steps.diff.outputs.changed }}
           JOB_STATUS: ${{ job.status }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          HEARTBEAT: ${{ steps.heartbeat.outcome }}
+          GUARD_OLD: ${{ steps.guard.outputs.old }}
+          GUARD_NEW: ${{ steps.guard.outputs.new }}
+          GUARD_BLOCKED: ${{ steps.guard.outputs.blocked }}
         run: |
           RUN_TIME_UTC="$(date -u '+%F %H:%M UTC')" python3 - <<'PY'
           import json
@@ -132,21 +157,32 @@ jobs:
           run_time = os.environ["RUN_TIME_UTC"]
           run_url = os.environ["RUN_URL"]
           status = os.environ["JOB_STATUS"]
+          old_count = os.environ.get("GUARD_OLD", "")
+          new_count = os.environ.get("GUARD_NEW", "")
           if status == "success":
               with open("zones.json", encoding="utf-8") as bundle_file:
                   bundle = json.load(bundle_file)
               version = bundle["bundle_version"]
               zone_count = len(bundle["zones"])
               if os.environ.get("CHANGED") == "true":
-                  detail = (f"PUBLISHED {version} · {zone_count} zones · source changed · "
+                  detail = (f"PUBLISHED {version} · {old_count} → {new_count} zones · source changed · "
                             f"generated {bundle['generated_at']}")
               else:
                   detail = (f"no change — bundle stays {version} · {zone_count} zones · "
                             f"source unchanged since {bundle['generated_at']}")
               message = f"avg-speed zones weekly — {run_time}: {detail}\n{run_url}"
+          elif os.environ.get("GUARD_BLOCKED") == "true":
+              with open("zones.json", encoding="utf-8") as bundle_file:
+                  bundle = json.load(bundle_file)
+              message = (f"avg-speed zones weekly — {run_time}: BLOCKED — zones "
+                         f"{old_count} → {new_count}, not published; bundle stays {bundle['bundle_version']}\n"
+                         f"{run_url}")
           else:
               message = f"avg-speed zones weekly — {run_time}: RUN {status} — {run_url}"
+          if os.environ.get("HEARTBEAT") != "success":
+              message += "\n⚠ heartbeat failed"
 
+          print(message, flush=True)
           payload = urllib.parse.urlencode({
               "chat_id": os.environ["TELEGRAM_CHAT_ID"],
               "text": message,
@@ -178,10 +214,10 @@ jobs:
                   last_error = f"HTTP {error.code}; ok=false"
               except Exception as error:
                   print(
-                      f"Telegram request failed; ok=false ({type(error).__name__}: {error})",
+                      f"Telegram request failed; ok=false ({type(error).__name__})",
                       flush=True,
                   )
-                  last_error = f"{type(error).__name__}: {error}"
+                  last_error = type(error).__name__
 
           if last_error is not None:
               raise SystemExit(
