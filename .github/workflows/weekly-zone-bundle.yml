@@ -71,3 +71,60 @@ jobs:
       - name: No-change summary
         if: steps.diff.outputs.changed == 'false'
         run: echo "MyMaps content unchanged — bundle stays as published (no commit)."
+
+      - name: Notify Telegram
+        if: always()
+        env:
+          TELEGRAM_BOT_TOKEN: ${{ secrets.TELEGRAM_BOT_TOKEN }}
+          TELEGRAM_CHAT_ID: ${{ secrets.TELEGRAM_CHAT_ID }}
+          CHANGED: ${{ steps.diff.outputs.changed }}
+          JOB_STATUS: ${{ job.status }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          DATE_UTC="$(date -u +%F)" python3 - <<'PY'
+          import json
+          import os
+          import urllib.error
+          import urllib.parse
+          import urllib.request
+
+          date = os.environ["DATE_UTC"]
+          run_url = os.environ["RUN_URL"]
+          status = os.environ["JOB_STATUS"]
+          if status == "success":
+              with open("zones.json", encoding="utf-8") as bundle_file:
+                  bundle = json.load(bundle_file)
+              version = bundle["bundle_version"]
+              zone_count = len(bundle["zones"])
+              if os.environ.get("CHANGED") == "true":
+                  detail = (f"PUBLISHED {version} · {zone_count} zones · source changed · "
+                            f"generated {bundle['generated_at']}")
+              else:
+                  detail = (f"no change — bundle stays {version} · {zone_count} zones · "
+                            f"source unchanged since {bundle['generated_at']}")
+              message = f"avg-speed zones weekly — {date} (03:00 UTC): {detail}\n{run_url}"
+          else:
+              message = f"avg-speed zones weekly — {date}: RUN {status} — {run_url}\n{run_url}"
+
+          payload = urllib.parse.urlencode({
+              "chat_id": os.environ["TELEGRAM_CHAT_ID"],
+              "text": message,
+          }).encode("utf-8")
+          request = urllib.request.Request(
+              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
+              data=payload,
+              method="POST",
+          )
+          try:
+              with urllib.request.urlopen(request, timeout=20) as response:
+                  result = json.load(response)
+                  print(f"Telegram HTTP {response.status}; ok={result.get('ok')}")
+                  if response.status >= 400 or not result.get("ok"):
+                      raise SystemExit("Telegram sendMessage was not successful")
+          except urllib.error.HTTPError as error:
+              print(f"Telegram HTTP {error.code}; ok=false")
+              raise SystemExit("Telegram sendMessage failed") from None
+          except Exception as error:
+              print(f"Telegram request failed; ok=false ({type(error).__name__})")
+              raise SystemExit("Telegram sendMessage failed") from None
+          PY
