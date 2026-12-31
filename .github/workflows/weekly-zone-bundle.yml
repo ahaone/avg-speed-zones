@@ -1,20 +1,26 @@
 name: weekly-zone-bundle
 
 # Weekly regeneration of zones.json from the live Google MyMaps KML.
-# Publishes ONLY when the zone content actually changed (no-change runs commit nothing,
-# so phones see no update). Runs on GitHub's free public-repo minutes — no local machine needed.
+# Publishes ONLY when the zone content actually changed (no-change runs commit only a
+# heartbeat and leave zones.json untouched, so phones see no update). Runs on GitHub's
+# free public-repo minutes — no local machine needed.
 
 on:
   schedule:
-    - cron: "0 3 * * 1"   # Mondays 03:00 UTC = 06:00 EEST
+    - cron: "17 3 * * 1"   # Mondays at 03:17 UTC (scheduled; GitHub may start later)
   workflow_dispatch: {}   # manual run button, for testing
 
 permissions:
   contents: write
 
+concurrency:
+  group: weekly-zone-bundle
+  cancel-in-progress: false
+
 jobs:
   refresh:
     runs-on: ubuntu-latest
+    timeout-minutes: 15
     steps:
       - name: Check out bundle repo
         uses: actions/checkout@v4
@@ -49,6 +55,29 @@ jobs:
           print("changed=" + ("false" if a.get("zones") == b.get("zones") else "true"))
           EOF
 
+      - name: Collapse guard (zone count)
+        if: steps.diff.outputs.changed == 'true'
+        run: |
+          if [ ! -f zones.json ]; then
+            echo "No previous zones.json — skipping collapse guard."
+            exit 0
+          fi
+          python3 - <<'PY'
+          import json
+          import sys
+
+          old_count = len(json.load(open("zones.json", encoding="utf-8")).get("zones", []))
+          new_count = len(json.load(open("zones-new.json", encoding="utf-8")).get("zones", []))
+          print(f"zone count guard: old={old_count} new={new_count}")
+          if new_count == 0 or new_count < old_count * 0.8:
+              print(
+                  f"::error::zone count collapsed from {old_count} to {new_count} "
+                  f"(new must be > 0 and >= 80% of previous); refusing to publish",
+                  flush=True,
+              )
+              sys.exit(1)
+          PY
+
       - name: Bump bundle_version and publish
         if: steps.diff.outputs.changed == 'true'
         run: |
@@ -72,6 +101,17 @@ jobs:
         if: steps.diff.outputs.changed == 'false'
         run: echo "MyMaps content unchanged — bundle stays as published (no commit)."
 
+      - name: Record no-change heartbeat
+        if: steps.diff.outputs.changed == 'false'
+        run: |
+          mkdir -p .github
+          date -u '+%Y-%m-%dT%H:%M:%SZ' > .github/last-run.txt
+          git config user.name "zones-bot"
+          git config user.email "bot@avg-speed.local"
+          git add .github/last-run.txt
+          git commit -m "chore: weekly zone bundle no-change heartbeat $(date -u '+%Y-%m-%d')"
+          git push
+
       - name: Notify Telegram
         if: always()
         env:
@@ -81,14 +121,15 @@ jobs:
           JOB_STATUS: ${{ job.status }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
-          DATE_UTC="$(date -u +%F)" python3 - <<'PY'
+          RUN_TIME_UTC="$(date -u '+%F %H:%M UTC')" python3 - <<'PY'
           import json
           import os
+          import time
           import urllib.error
           import urllib.parse
           import urllib.request
 
-          date = os.environ["DATE_UTC"]
+          run_time = os.environ["RUN_TIME_UTC"]
           run_url = os.environ["RUN_URL"]
           status = os.environ["JOB_STATUS"]
           if status == "success":
@@ -102,29 +143,48 @@ jobs:
               else:
                   detail = (f"no change — bundle stays {version} · {zone_count} zones · "
                             f"source unchanged since {bundle['generated_at']}")
-              message = f"avg-speed zones weekly — {date} (03:00 UTC): {detail}\n{run_url}"
+              message = f"avg-speed zones weekly — {run_time}: {detail}\n{run_url}"
           else:
-              message = f"avg-speed zones weekly — {date}: RUN {status} — {run_url}\n{run_url}"
+              message = f"avg-speed zones weekly — {run_time}: RUN {status} — {run_url}"
 
           payload = urllib.parse.urlencode({
               "chat_id": os.environ["TELEGRAM_CHAT_ID"],
               "text": message,
           }).encode("utf-8")
-          request = urllib.request.Request(
-              f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage",
-              data=payload,
-              method="POST",
-          )
-          try:
-              with urllib.request.urlopen(request, timeout=20) as response:
-                  result = json.load(response)
-                  print(f"Telegram HTTP {response.status}; ok={result.get('ok')}")
-                  if response.status >= 400 or not result.get("ok"):
-                      raise SystemExit("Telegram sendMessage was not successful")
-          except urllib.error.HTTPError as error:
-              print(f"Telegram HTTP {error.code}; ok=false")
-              raise SystemExit("Telegram sendMessage failed") from None
-          except Exception as error:
-              print(f"Telegram request failed; ok=false ({type(error).__name__})")
-              raise SystemExit("Telegram sendMessage failed") from None
+          url = f"https://api.telegram.org/bot{os.environ['TELEGRAM_BOT_TOKEN']}/sendMessage"
+
+          last_error = None
+          for attempt in (1, 2):
+              if attempt == 2:
+                  print("Retrying Telegram sendMessage in 10s...", flush=True)
+                  time.sleep(10)
+              request = urllib.request.Request(url, data=payload, method="POST")
+              try:
+                  with urllib.request.urlopen(request, timeout=20) as response:
+                      raw_body = response.read()
+                      try:
+                          result = json.loads(raw_body.decode("utf-8"))
+                      except Exception:
+                          result = {}
+                      ok = bool(result.get("ok"))
+                      print(f"Telegram HTTP {response.status}; ok={ok}", flush=True)
+                      if response.status >= 400 or not ok:
+                          last_error = f"HTTP {response.status}; ok={ok}"
+                      else:
+                          last_error = None
+                          break
+              except urllib.error.HTTPError as error:
+                  print(f"Telegram HTTP {error.code}; ok=false", flush=True)
+                  last_error = f"HTTP {error.code}; ok=false"
+              except Exception as error:
+                  print(
+                      f"Telegram request failed; ok=false ({type(error).__name__}: {error})",
+                      flush=True,
+                  )
+                  last_error = f"{type(error).__name__}: {error}"
+
+          if last_error is not None:
+              raise SystemExit(
+                  f"Telegram sendMessage failed after 2 attempts: {last_error}"
+              )
           PY
