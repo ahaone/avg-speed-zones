@@ -1,7 +1,7 @@
 {
  "schema_version": 1,
- "bundle_version": "v8",
- "generated_at": "2026-11-16T02:18:08Z",
+ "bundle_version": "v9",
+ "generated_at": "2027-01-01T09:46:52Z",
  "source": {
   "url": "https://www.google.com/maps/d/u/0/kml?mid=1bydr93x-u18Oz3lm7ngmWhVTgsP2Eys&forcekml=1",
   "placemarks": 113,
@@ -53241,7 +53241,7 @@
    "id": "kabile-vodenichane",
    "name_bg": "Кабиле - Воденичане",
    "road": "A-1",
-   "cert_len_m": 0,
+   "cert_len_m": 17688,
    "polyline": [
     [
      42.556859,
@@ -57597,7 +57597,7 @@
    "id": "polsko-padarevo-kabile",
    "name_bg": "Полско Пъдарево - Кабиле",
    "road": "A-1",
-   "cert_len_m": 35,
+   "cert_len_m": 35860,
    "polyline": [
     [
      42.540241,
