@@ -81,6 +81,7 @@ jobs:
           python3 src/tools/candidate_builder.py \
             --verification work/verification.json \
             --kml inbox/zones-live.kml \
+            --direction-geometry-evidence src/tests/fixtures/direction-geometry-live-43.json \
             --output work/candidate.json \
             --bundle-version "${{ steps.version.outputs.version }}" \
             --allow-uncertified-active \
