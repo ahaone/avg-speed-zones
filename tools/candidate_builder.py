@@ -712,6 +712,70 @@ def _direction_record(
     }
 
 
+def _validate_report_inventory(
+    report: dict[str, Any],
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, dict[str, Any]]]:
+    """Validate report list counts and require exactly two owned direction rows per section."""
+    summary = report.get("summary")
+    rows = report.get("rows")
+    source_sections = report.get("sections")
+    if not isinstance(summary, dict):
+        raise CandidateError("verification report summary must be an object")
+    if not isinstance(rows, list) or not isinstance(source_sections, list):
+        raise CandidateError("verification report rows and sections must be arrays")
+    if summary.get("rows") != len(rows) or summary.get("sections") != len(source_sections):
+        raise CandidateError(
+            "Phase 2 summary counts differ from report lists: "
+            f"summary {summary.get('rows')} rows/{summary.get('sections')} sections, "
+            f"lists {len(rows)} rows/{len(source_sections)} sections"
+        )
+    rows_by_key: dict[str, dict[str, Any]] = {}
+    for row in rows:
+        if not isinstance(row, dict) or not isinstance(row.get("direction_key"), str):
+            raise CandidateError("verification report contains a malformed direction row")
+        if row["direction_key"] in rows_by_key:
+            raise CandidateError(f"duplicate Phase 2 direction_key: {row['direction_key']}")
+        rows_by_key[row["direction_key"]] = row
+
+    seen_section_keys: set[str] = set()
+    claimed_direction_keys: set[str] = set()
+    for section in source_sections:
+        if not isinstance(section, dict):
+            raise CandidateError("verification report contains a malformed section")
+        section_key = section.get("section_key")
+        if not isinstance(section_key, str) or not section_key:
+            raise CandidateError("verification section requires section_key")
+        if section_key in seen_section_keys:
+            raise CandidateError("Phase 2 section keys are not unique")
+        seen_section_keys.add(section_key)
+        directions = section.get("directions")
+        if not isinstance(directions, list) or len(directions) != 2:
+            raise CandidateError(f"verification section {section_key} must have exactly two direction rows")
+        section_direction_keys: set[str] = set()
+        for direction in directions:
+            if not isinstance(direction, dict):
+                raise CandidateError(f"verification section {section_key} has a malformed direction")
+            direction_key = direction.get("direction_key")
+            if not isinstance(direction_key, str) or not direction_key:
+                raise CandidateError(f"verification section {section_key} has a malformed direction")
+            row = rows_by_key.get(direction_key)
+            if row is None:
+                raise CandidateError(f"verification section {section_key} references an absent direction row")
+            if row.get("section_key") != section_key:
+                raise CandidateError(
+                    f"verification section {section_key} references a direction row from another section"
+                )
+            if direction_key in section_direction_keys:
+                raise CandidateError(f"verification section {section_key} must reference two distinct direction rows")
+            if direction_key in claimed_direction_keys:
+                raise CandidateError(f"Phase 2 direction row {direction_key} belongs to more than one section")
+            section_direction_keys.add(direction_key)
+            claimed_direction_keys.add(direction_key)
+    if len(claimed_direction_keys) != len(rows):
+        raise CandidateError("Phase 2 direction rows are not exactly the two direction rows per section")
+    return rows, source_sections, rows_by_key
+
+
 def build_candidate(
     verification: dict[str, Any],
     kml: str | bytes,
@@ -727,26 +791,11 @@ def build_candidate(
     """Assemble auditable held/active candidate records from verified local evidence."""
     if not isinstance(verification, dict):
         raise CandidateError("verification report must be a JSON object")
-    summary = verification.get("summary")
-    if not isinstance(summary, dict) or summary.get("rows") != 82 or summary.get("sections") != 41:
-        raise CandidateError("Phase 2 counts differ from required 82 rows/41 sections baseline")
-    rows = verification.get("rows")
-    source_sections = verification.get("sections")
-    if not isinstance(rows, list) or len(rows) != 82 or not isinstance(source_sections, list) or len(source_sections) != 41:
-        raise CandidateError("Phase 2 counts differ from required 82 rows/41 sections baseline")
-    rows_by_key: dict[str, dict[str, Any]] = {}
-    for row in rows:
-        if not isinstance(row, dict) or not isinstance(row.get("direction_key"), str):
-            raise CandidateError("verification report contains a malformed direction row")
-        if row["direction_key"] in rows_by_key:
-            raise CandidateError(f"duplicate Phase 2 direction_key: {row['direction_key']}")
-        rows_by_key[row["direction_key"]] = row
-    if len(rows_by_key) != 82:
-        raise CandidateError("Phase 2 direction rows are not unique")
+    rows, source_sections, rows_by_key = _validate_report_inventory(verification)
 
     identities = [_section_identity(section, rows_by_key) for section in source_sections]
     section_keys = [identity["section_key"] for identity in identities]
-    if len(set(section_keys)) != 41:
+    if len(set(section_keys)) != len(source_sections):
         raise CandidateError("Phase 2 section keys are not unique")
     parsed = parse_kml(kml)
     lines_by_section, issues_by_section = _match_lines(parsed, identities)
@@ -986,8 +1035,8 @@ def build_candidate(
             "unmapped_image_count": len(unmapped_evidence),
         },
         "summary": {
-            "row_count": 82,
-            "section_count": 41,
+            "row_count": len(rows),
+            "section_count": len(source_sections),
             "direction_count": sum(len(section["directions"]) for section in candidate_sections),
             "geometry_line_count": parsed["line_count"],
             "geometry_matched_count": len(matched_line_indices),

@@ -38,14 +38,20 @@ def _direction(key: str, start: str, end: str, start_m: int, end_m: int, status:
     }
 
 
-def make_inputs(*, target_road: str = "I-1", target_labels: tuple[str, str] = ("Alpha", "Beta"), conflict: str | None = None) -> tuple[dict, str, dict]:
-    """Build a complete 82-row/41-section Phase 2 report and matching synthetic KML."""
+def make_inputs(
+    *,
+    target_road: str = "I-1",
+    target_labels: tuple[str, str] = ("Alpha", "Beta"),
+    conflict: str | None = None,
+    section_count: int = 41,
+) -> tuple[dict, str, dict]:
+    """Build a complete two-row-per-section Phase 2 report and matching synthetic KML."""
     rows: list[dict] = []
     sections: list[dict] = []
     line_records: list[tuple[str, str, str, str, list[dict[str, float]]]] = []
     evidence_images: list[dict] = []
 
-    for index in range(41):
+    for index in range(section_count):
         section_key = "target" if index == 0 else f"dummy-{index:02d}"
         start_coord, end_coord = _coordinates(index)
         if index == 0:
@@ -136,7 +142,7 @@ def make_inputs(*, target_road: str = "I-1", target_labels: tuple[str, str] = ("
         "km_points_sha256": "c" * 64,
         "ria_road_links_path": "/archive/roadlinks.gml",
         "ria_road_links_sha256": "d" * 64,
-        "summary": {"rows": 82, "sections": 41},
+        "summary": {"rows": len(rows), "sections": len(sections)},
         "rows": rows,
         "sections": sections,
     }
@@ -368,11 +374,65 @@ class CandidateBuilderTests(unittest.TestCase):
                 "--certificate-evidence", str(evidence_path), "--output", str(root / "zones.json"), "--write",
             ]), 2)
 
-    def test_phase_two_counts_must_remain_82_rows_and_41_sections(self) -> None:
-        """Stop on an inventory count drift instead of silently accepting a new baseline."""
+    def test_43_sections_86_rows_report_succeeds_with_derived_counts(self) -> None:
+        """Accept a 43-section/86-row report and expose counts derived from its lists."""
+        verification, kml, evidence = make_inputs(section_count=43)
+        candidate = _build(verification, kml, evidence)
+        self.assertEqual(candidate["summary"]["row_count"], 86)
+        self.assertEqual(candidate["summary"]["section_count"], 43)
+        self.assertEqual(candidate["summary"]["direction_count"], 86)
+        self.assertEqual(len(candidate["sections"]), 43)
+        self.assertEqual(candidate["geometry_inventory"]["line_count"], 43)
+        self.assertEqual(candidate["geometry_inventory"]["matched_line_count"], 43)
+        self.assertEqual([zone["id"] for zone in candidate["zones"]], ["target"])
+
+    def test_summary_counts_must_match_report_list_lengths(self) -> None:
+        """Fail closed when summary counts disagree with the report's actual lists."""
+        for field, mismatched_value in (("rows", 81), ("sections", 40)):
+            with self.subTest(field=field):
+                verification, kml, evidence = make_inputs()
+                verification["summary"][field] = mismatched_value
+                with self.assertRaisesRegex(candidate_builder.CandidateError, "summary counts differ"):
+                    _build(verification, kml, evidence)
+
+    def test_duplicate_section_keys_are_rejected(self) -> None:
+        """Reject duplicate section keys without relying on a fixed baseline count."""
         verification, kml, evidence = make_inputs()
-        verification["summary"]["rows"] = 81
-        with self.assertRaisesRegex(ValueError, "82 rows/41 sections"):
+        verification["sections"][1]["section_key"] = "target"
+        with self.assertRaisesRegex(candidate_builder.CandidateError, "section keys are not unique"):
+            _build(verification, kml, evidence)
+
+    def test_section_requires_exactly_two_direction_rows(self) -> None:
+        """Reject a section that does not list exactly two direction rows."""
+        verification, kml, evidence = make_inputs()
+        verification["sections"][0]["directions"].pop()
+        with self.assertRaisesRegex(candidate_builder.CandidateError, "exactly two direction rows"):
+            _build(verification, kml, evidence)
+
+    def test_section_requires_two_distinct_direction_rows(self) -> None:
+        """Reject a section whose two direction entries reference the same row."""
+        verification, kml, evidence = make_inputs()
+        forward_key = verification["sections"][0]["directions"][0]["direction_key"]
+        verification["sections"][0]["directions"][1]["direction_key"] = forward_key
+        with self.assertRaisesRegex(candidate_builder.CandidateError, "two distinct direction rows"):
+            _build(verification, kml, evidence)
+
+    def test_section_direction_row_from_another_section_is_rejected(self) -> None:
+        """Reject a section direction entry that references another section's row."""
+        verification, kml, evidence = make_inputs()
+        foreign_key = verification["sections"][1]["directions"][0]["direction_key"]
+        verification["sections"][0]["directions"][0]["direction_key"] = foreign_key
+        with self.assertRaisesRegex(candidate_builder.CandidateError, "from another section"):
+            _build(verification, kml, evidence)
+
+    def test_extra_direction_row_owned_by_no_section_is_rejected(self) -> None:
+        """Reject an unowned direction row even when summary counts match the lists."""
+        verification, kml, evidence = make_inputs()
+        extra = copy.deepcopy(verification["rows"][0])
+        extra["direction_key"] = "extra:forward"
+        verification["rows"].append(extra)
+        verification["summary"]["rows"] = len(verification["rows"])
+        with self.assertRaisesRegex(candidate_builder.CandidateError, "exactly the two direction rows per section"):
             _build(verification, kml, evidence)
 
 
