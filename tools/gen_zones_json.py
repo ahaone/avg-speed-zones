@@ -130,9 +130,26 @@ def parse_road(description: str) -> str:
 
 
 def parse_certified_length(description: str, geometry_m: float) -> int:
-    """Extract certified metres, using geometry only as a strict fallback."""
-    match = re.search(r"(?:Дължина(?: на участъка)?|length)\s*(?:в метри)?\s*[:：]?\s*(\d+(?:[.,]\d+)?)\s*m?", description, re.IGNORECASE)
-    return round(float(match.group(1).replace(",", "."))) if match else round(geometry_m)
+    """Extract a plausible certified length, falling back to measured geometry.
+
+    Certified values below 500 m or above three times the measured geometry
+    are treated as malformed metadata; this filters truncated/zero parses while
+    allowing ordinary survey rounding differences.
+    """
+    number_pattern = r"\d+(?:[ \u00a0\u202f]\d{3})*(?:[.,]\d+)?"
+    match = re.search(
+        rf"(?:Дължина(?: на участъка)?|length)\s*(?:в метри)?\s*[:：]?\s*({number_pattern})\s*m?",
+        description,
+        re.IGNORECASE,
+    )
+    if not match:
+        return round(geometry_m)
+
+    raw_value = re.sub(r"[ \u00a0\u202f]", "", match.group(1)).replace(",", ".")
+    certified_m = round(float(raw_value))
+    if certified_m <= 0 or certified_m < 500 or certified_m > 3 * geometry_m:
+        return round(geometry_m)
+    return certified_m
 
 
 def parse_kml(source: Path) -> tuple[list[dict], int, int]:
