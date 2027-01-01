@@ -596,6 +596,34 @@ class DirectionGeometryVerifierTests(unittest.TestCase):
                 forward = result["sections"]["section-syn"]["directions"]["forward"]
                 self.assertAlmostEqual(forward["median_lateral_m"], offset_m, delta=0.05)
 
+    def test_c1_quarantine_keeps_verified_line_and_records_declared_length_conflict(self) -> None:
+        """Keep C1 geometry eligible while preserving the explicit quarantine conflict."""
+        report = synthetic_report(
+            "1", span_m=7500, declared_span_m=11266,
+            section_key="section-8b27d9c66a59f094f958",
+        )
+        section = report["sections"][0]
+        section["directions"][0].update({"start_label": "Жеглица (км 23+485)", "end_label": "Срацимирово (км 34+751)"})
+        section["directions"][1].update({"start_label": "Срацимирово (км 34+751)", "end_label": "Жеглица (км 23+485)"})
+        for row in report["rows"]:
+            row["raw_labels"] = {"start": "Жеглица", "end": "Срацимирово"}
+            row["road_code"] = "1"
+        line = straight_line(42.0, 42.0 + 7500 / 111_194.9, 23.0002)
+        reverse_line = list(reversed(line))
+        links = {"I-1": [tuple(tuple(point) for point in line)]}
+        evidence = direction_evidence_doc(dict([
+            direction_evidence_entry("section-8b27d9c66a59f094f958:forward", line, carriageway="I-1"),
+            direction_evidence_entry("section-8b27d9c66a59f094f958:reverse", reverse_line, carriageway="I-1"),
+        ]))
+        result = evaluate_direction_geometry(report, evidence, links)
+        self.assertTrue(result["valid"], result["violations"])
+        self.assertEqual(result["summary"]["directions"], 2)
+        self.assertAlmostEqual(result["sections"][section["section_key"]]["directions"]["forward"]["geometry_len_m"], 7500, delta=2)
+        self.assertAlmostEqual(result["sections"][section["section_key"]]["directions"]["reverse"]["geometry_len_m"], 7500, delta=2)
+        self.assertEqual(result["sections"][section["section_key"]]["status"], "QUARANTINE")
+        self.assertEqual(result["sections"][section["section_key"]]["length_conflict"], "KNOWN_CONFLICT_C1")
+        self.assertTrue(result["sections"][section["section_key"]]["skip_declared_length_gate"])
+
     def test_declared_length_over_one_km_must_be_within_five_percent(self) -> None:
         """Gate declared spans over 1 km at +/-5% and skip shorter spans."""
         report, links, evidence = paired_fixture()

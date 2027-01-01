@@ -700,14 +700,27 @@ def evaluate_direction_geometry(
         for name, record in ordered:
             if not isinstance(record.get("direction_key"), str) or not record["direction_key"]:
                 add_violation("INCOMPLETE_DIRECTION_PAIR", section_key, name, "direction_key missing")
+        section_rows = [
+            rows_by_key[record["direction_key"]]
+            for _, record in ordered
+            if record.get("direction_key") in rows_by_key
+        ]
+        quarantine_reason = section.get("quarantine_reason")
+        if quarantine_reason is None:
+            quarantine_reason = _section_conflict(section_rows)
         section_output: dict[str, Any] = {
             "road_code": road_code,
             "paired": False,
             "side_dot_m": None,
             "directions": {},
+            "status": "QUARANTINE" if quarantine_reason else "PASS",
+            "declared_span_m": section.get("declared_span_m") if quarantine_reason else None,
+            "quarantine_reason": quarantine_reason,
+            "skip_declared_length_gate": bool(quarantine_reason),
         }
+        if quarantine_reason:
+            section_output["length_conflict"] = quarantine_reason
         outputs[section_key] = section_output
-
         parsed_lines: dict[str, list[tuple[float, float]]] = {}
         entry_status: dict[str, str] = {}
         for name, record in ordered:
@@ -750,6 +763,8 @@ def evaluate_direction_geometry(
                 "source_carriageway": carriageway,
                 "source_road_link_ids": list(link_ids),
             })
+            if quarantine_reason:
+                direction_output["declared_length_conflict"] = quarantine_reason
         # Both halves of a pair must be present and verified.
         missing_or_bad = [name for name, _ in ordered if name not in parsed_lines]
         if missing_or_bad and len(missing_or_bad) == 1 and any(
@@ -792,7 +807,7 @@ def evaluate_direction_geometry(
                 add_violation("REPEATED_EDGE", section_key, name, "polyline traverses an edge more than once")
             if max_turn > DIRECTION_MAX_TURN_DEGREES:
                 add_violation("TURN_EXCEEDS_150", section_key, name, f"turn {max_turn:.1f} deg")
-            if isinstance(declared_span, (int, float)) and not isinstance(declared_span, bool) and declared_span > DIRECTION_LENGTH_REFERENCE_MIN_M:
+            if not section_output.get("skip_declared_length_gate") and isinstance(declared_span, (int, float)) and not isinstance(declared_span, bool) and declared_span > DIRECTION_LENGTH_REFERENCE_MIN_M:
                 relative = abs(line_length / declared_span - 1.0)
                 if relative > DIRECTION_LENGTH_TOLERANCE:
                     add_violation(
@@ -919,9 +934,11 @@ def _section_conflict(row_records: list[dict[str, Any]]) -> str | None:
     """Return the explicit known C1/C2 quarantine reason for a matching section."""
     if not row_records:
         return None
-    road = row_records[0]["road_code"]
+    road = row_records[0].get("road_code")
+    if road is None:
+        return None
     endpoints = {
-        _endpoint_label(row["raw_labels"][endpoint])
+        _endpoint_label(row.get("raw_labels", {}).get(endpoint, ""))
         for row in row_records for endpoint in ("start", "end")
     }
     if road == "1" and any("жеглица" in value for value in endpoints) and any("срацимирово" in value for value in endpoints):
