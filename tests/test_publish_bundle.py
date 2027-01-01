@@ -326,6 +326,157 @@ class PublisherTests(unittest.TestCase):
         with self.assertRaises(publish_bundle.ValidationError):
             publish_bundle.build_artifacts(candidate)
 
+    def direction_geometry(self, carriageway: str = "A-1") -> dict:
+        """Return a valid optional per-direction geometry record for publisher tests."""
+        return {
+            "status": "VERIFIED",
+            "source": "RIA",
+            "source_snapshot_sha256": "e" * 64,
+            "source_road_link_ids": [carriageway],
+            "source_carriageway": carriageway,
+            "travel_ordered_polyline": [[42.0, 23.0], [42.005, 23.0], [42.01, 23.0]],
+            "geometry_len_m": 1111.95,
+            "start_heading": 0.0,
+        }
+
+    def add_direction_geometry(self, candidate: dict) -> dict:
+        """Attach valid direction geometry to both directions of synthetic-zone-a."""
+        section = next(item for item in candidate["sections"] if item["section_key"] == "synthetic-zone-a")
+        section["directions"]["forward"]["geometry"] = self.direction_geometry("A-1")
+        section["directions"]["reverse"]["geometry"] = self.direction_geometry("A-1L")
+        return candidate
+
+    def test_direction_geometry_is_preserved_with_schema_one_and_deterministic_bytes(self) -> None:
+        """Publish optional directions.*.geometry additively without changing zones or schema."""
+        base_candidate = self.load_valid()
+        base_bundle, base_manifest, base_summary = publish_bundle.build_artifacts(base_candidate)
+        candidate = self.add_direction_geometry(self.load_valid())
+        first_bundle, first_manifest, summary = publish_bundle.build_artifacts(candidate)
+        second_bundle, second_manifest, _ = publish_bundle.build_artifacts(copy.deepcopy(candidate))
+        self.assertEqual(first_bundle, second_bundle)
+        self.assertEqual(first_manifest, second_manifest)
+        payload = json.loads(first_bundle)
+        self.assertEqual(payload["schema_version"], 1)
+        self.assertEqual(payload["zones"], json.loads(base_bundle)["zones"])
+        self.assertEqual(summary["zone_count"], base_summary["zone_count"])
+        self.assertEqual(summary["hold_count"], base_summary["hold_count"])
+        self.assertEqual(summary["direction_count"], base_summary["direction_count"])
+        section_out = next(item for item in payload["sections"] if item["section_key"] == "synthetic-zone-a")
+        direction = section_out["directions"]["forward"]
+        self.assertEqual(direction["geometry"]["travel_ordered_polyline"], [[42.0, 23.0], [42.005, 23.0], [42.01, 23.0]])
+        self.assertEqual(direction["geometry"]["source_snapshot_sha256"], "e" * 64)
+        self.assertEqual(section_out["directions"]["reverse"]["geometry"]["source_carriageway"], "A-1L")
+        base_payload = json.loads(base_bundle)
+        self.assertNotIn("geometry", base_payload["sections"][0]["directions"]["forward"])
+
+    def target_section(self, candidate: dict) -> dict:
+        """Return synthetic-zone-a from a fixture candidate."""
+        return next(item for item in candidate["sections"] if item["section_key"] == "synthetic-zone-a")
+
+    def test_malformed_or_incomplete_direction_geometry_is_rejected(self) -> None:
+        """Reject incomplete pairs, bad shapes, coordinates, provenance and unverified status."""
+        cases = []
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        del self.target_section(candidate)["directions"]["reverse"]["geometry"]
+        cases.append(("incomplete_pair", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        del self.target_section(candidate)["directions"]["forward"]["geometry"]["status"]
+        cases.append(("missing_status", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["status"] = "UNVERIFIED"
+        cases.append(("unverified_status", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["source_snapshot_sha256"] = "bad"
+        cases.append(("bad_sha", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        del self.target_section(candidate)["directions"]["forward"]["geometry"]["source_snapshot_sha256"]
+        cases.append(("missing_provenance", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["source"] = "UNKNOWN"
+        cases.append(("unknown_source", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["source_road_link_ids"] = []
+        cases.append(("missing_road_links", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["travel_ordered_polyline"] = [[95.0, 23.0], [42.0, 23.0]]
+        cases.append(("out_of_bounds_coords", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["travel_ordered_polyline"] = [[42.0, 23.0]]
+        cases.append(("single_point", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["geometry_len_m"] = 0
+        cases.append(("zero_length", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        self.target_section(candidate)["directions"]["forward"]["geometry"]["start_heading"] = 360.0
+        cases.append(("bad_heading", candidate))
+
+        candidate = self.add_direction_geometry(self.load_valid())
+        candidate["sections"].append({
+            "section_key": "one-direction-with-geometry",
+            "road": "S-4",
+            "name_bg": "Еднопосочна",
+            "directions": {
+                "forward": {
+                    "name_bg": "Напред",
+                    "status": "CERTIFIED",
+                    "release_state": "UNDER_VERIFICATION",
+                    "cert_len_m": None,
+                    "cert_url": None,
+                    "cert_sha256": None,
+                    "gates": {"chainage": "PASS", "ria": "UNVERIFIED", "length": "REVIEW"},
+                    "geometry": self.direction_geometry("S-4"),
+                }
+            },
+        })
+        cases.append(("one_direction_with_geometry", candidate))
+
+        for label, malformed in cases:
+            with self.subTest(case=label), self.assertRaises(publish_bundle.ValidationError):
+                publish_bundle.build_artifacts(malformed)
+
+    def test_shared_geometry_and_legacy_zone_projection_are_unchanged_by_direction_geometry(self) -> None:
+        """Keep shared section.geometry, legacy zones and v8 input behaviour unchanged."""
+        candidate = self.load_valid()
+        section = self.target_section(candidate)
+        section["geometry"] = {
+            "normalized_polyline": [[42.0, 23.0], [42.01, 23.0]],
+            "geometry_len_m": 1111.95,
+        }
+        shared_before = copy.deepcopy(section["geometry"])
+        candidate = self.add_direction_geometry(candidate)
+        bundle, _, _ = publish_bundle.build_artifacts(candidate)
+        published = next(item for item in json.loads(bundle)["sections"] if item["section_key"] == section["section_key"])
+        self.assertEqual(published["geometry"], shared_before)
+        legacy = json.loads((FIXTURES / "publisher-legacy-only.json").read_text(encoding="utf-8"))
+        legacy_bundle, _, _ = publish_bundle.build_artifacts(legacy)
+        self.assertEqual(json.loads(legacy_bundle)["schema_version"], 1)
+
+    def test_direction_geometry_does_not_promote_pending_sections(self) -> None:
+        """Attach geometry to a held direction without changing its release state or hold count."""
+        candidate = self.load_valid()
+        candidate["zones"] = [zone for zone in candidate["zones"] if zone["id"] != "synthetic-zone-a"]
+        section = next(item for item in candidate["sections"] if item["section_key"] == "synthetic-zone-a")
+        section["directions"]["forward"].update(status="PENDING_VERIFICATION", release_state="UNDER_VERIFICATION")
+        section["directions"]["forward"]["geometry"] = self.direction_geometry("A-1")
+        section["directions"]["reverse"]["geometry"] = self.direction_geometry("A-1L")
+        bundle, _, summary = publish_bundle.build_artifacts(candidate)
+        payload = json.loads(bundle)
+        self.assertEqual(summary["hold_count"], 1)
+        held = next(item for item in payload["sections"] if item["section_key"] == "synthetic-zone-a")
+        self.assertEqual(held["directions"]["forward"]["status"], "PENDING_VERIFICATION")
+        self.assertEqual(held["directions"]["forward"]["release_state"], "UNDER_VERIFICATION")
+
 
 if __name__ == "__main__":
     unittest.main()

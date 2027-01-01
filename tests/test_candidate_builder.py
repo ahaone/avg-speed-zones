@@ -14,6 +14,145 @@ from tools import candidate_builder, publish_bundle
 
 
 CERTIFICATE_SHA = "a" * 64
+DIRECTION_GEOMETRY_SHA = "e" * 64
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+
+
+def _direction_evidence(
+    entries: dict,
+    *,
+    snapshot_sha256: str = DIRECTION_GEOMETRY_SHA,
+    url: str = "https://example.invalid/roadlinks.gml",
+    retrieved_at: str = "2026-12-30T21:07:00Z",
+) -> dict:
+    """Build a provenance-bearing per-direction geometry evidence document."""
+    return {
+        "schema_version": 1,
+        "source": {
+            "url": url,
+            "snapshot_sha256": snapshot_sha256,
+            "retrieved_at": retrieved_at,
+        },
+        "directions": entries,
+    }
+
+
+def _direction_geometry_entry(
+    line: list,
+    *,
+    carriageway: str = "A-2",
+    status: str = "VERIFIED",
+    road_link_ids: list[str] | None = None,
+) -> dict:
+    """Create one verified per-direction RIA geometry evidence entry."""
+    return {
+        "status": status,
+        "travel_ordered_polyline": line,
+        "source_road_link_ids": list(road_link_ids) if road_link_ids is not None else [carriageway],
+        "source_carriageway": carriageway,
+    }
+
+
+def _section_direction_keys(verification: dict, section_key: str) -> tuple[str, str]:
+    """Return the forward (ascending chainage) and reverse direction keys."""
+    section = next(item for item in verification["sections"] if item["section_key"] == section_key)
+    forward = next(item for item in section["directions"] if item["start_chainage_m"] < item["end_chainage_m"])
+    reverse = next(item for item in section["directions"] if item is not forward)
+    return forward["direction_key"], reverse["direction_key"]
+
+
+def _live_fixture_inputs(fixture: dict) -> tuple[dict, str]:
+    """Build a minimal two-section verification report and matching KML from the live fixture."""
+    rows: list[dict] = []
+    sections: list[dict] = []
+    kml_lines: list[str] = []
+    for record in fixture["sections"]:
+        forward, reverse = record["forward"], record["reverse"]
+        road_code = record["road_code"]
+        low, high = record["mapped_coordinates"]["low"], record["mapped_coordinates"]["high"]
+        direction_summaries = [
+            {
+                "direction_key": forward["direction_key"],
+                "official_status": "CERTIFIED",
+                "start_label": forward["start_label"],
+                "end_label": forward["end_label"],
+                "start_chainage_m": forward["start_chainage_m"],
+                "end_chainage_m": forward["end_chainage_m"],
+                "declared_span_m": record["declared_span_m"],
+                "status": "CHAINAGE_OK",
+                "reasons": [],
+            },
+            {
+                "direction_key": reverse["direction_key"],
+                "official_status": "CERTIFIED",
+                "start_label": reverse["start_label"],
+                "end_label": reverse["end_label"],
+                "start_chainage_m": reverse["start_chainage_m"],
+                "end_chainage_m": reverse["end_chainage_m"],
+                "declared_span_m": record["declared_span_m"],
+                "status": "CHAINAGE_OK",
+                "reasons": [],
+            },
+        ]
+        sections.append({
+            "section_key": record["section_key"],
+            "road_label": record["road_label"],
+            "road_code": road_code,
+            "endpoints": [forward["start_label"], forward["end_label"]],
+            "declared_span_m": record["declared_span_m"],
+            "mapped_span_m": record["declared_span_m"],
+            "chainage_status": "CHAINAGE_OK",
+            "directions": direction_summaries,
+            "ria_alignment": "OK",
+            "ria_road_link_ids": [road_code],
+            "ria_median_distance_m": 0.0,
+            "status": "PASS",
+            "reasons": [],
+            "requires": [],
+        })
+        for summary, start_point, end_point in (
+            (direction_summaries[0], low, high),
+            (direction_summaries[1], high, low),
+        ):
+            rows.append({
+                "direction_key": summary["direction_key"],
+                "section_key": record["section_key"],
+                "official_status": summary["official_status"],
+                "raw_labels": {
+                    "road": record["road_label"],
+                    "start": summary["start_label"],
+                    "end": summary["end_label"],
+                },
+                "road_code": road_code,
+                "chainage_m": {"start": summary["start_chainage_m"], "end": summary["end_chainage_m"]},
+                "declared_span_m": record["declared_span_m"],
+                "mapped_coordinates": {"start": start_point, "end": end_point},
+                "endpoint_audit": {"start": {"status": "CHAINAGE_OK"}, "end": {"status": "CHAINAGE_OK"}},
+                "coordinate_distance_m": record["declared_span_m"],
+                "status": "CHAINAGE_OK",
+                "reasons": [],
+            })
+        kml_lines.append(_kml_line(
+            f"{forward['start_label']} - {forward['end_label']}",
+            road_code,
+            [{"lat": point[0], "lon": point[1]} for point in record["legacy_shared_polyline"]],
+        ))
+    kml = """<?xml version="1.0" encoding="UTF-8"?>
+<kml xmlns="http://www.opengis.net/kml/2.2"><Document>
+""" + "\n".join(kml_lines) + "</Document></kml>"
+    verification = {
+        "generated_at": "2027-01-01T12:00:00Z",
+        "source_path": "/archive/bgtoll-live.html",
+        "source_sha256": "b" * 64,
+        "km_points_path": "/archive/km_points.json",
+        "km_points_sha256": "c" * 64,
+        "ria_road_links_path": "/archive/rl.gml",
+        "ria_road_links_sha256": fixture["provenance"]["snapshot_sha256"],
+        "summary": {"rows": len(rows), "sections": len(sections)},
+        "rows": rows,
+        "sections": sections,
+    }
+    return verification, kml
 
 
 def _coordinates(index: int) -> tuple[dict[str, float], dict[str, float]]:
@@ -434,6 +573,221 @@ class CandidateBuilderTests(unittest.TestCase):
         verification["summary"]["rows"] = len(verification["rows"])
         with self.assertRaisesRegex(candidate_builder.CandidateError, "exactly the two direction rows per section"):
             _build(verification, kml, evidence)
+
+    def test_direction_geometry_evidence_attaches_paired_lines_and_preserves_shared_geometry(self) -> None:
+        """Attach each paired direction's own travel-ordered line without changing shared geometry."""
+        verification, kml, evidence = make_inputs(target_road="A-2")
+        forward_key, reverse_key = _section_direction_keys(verification, "target")
+        forward_line = [[42.0, 23.0], [42.005, 23.0], [42.01, 23.0]]
+        reverse_line = [[42.01, 23.001], [42.005, 23.001], [42.0, 23.001]]
+        direction_evidence = _direction_evidence({
+            forward_key: _direction_geometry_entry(forward_line, carriageway="A-2"),
+            reverse_key: _direction_geometry_entry(reverse_line, carriageway="A-2L"),
+        })
+        baseline = _build(verification, kml, evidence)
+        candidate = _build(verification, kml, evidence, direction_geometry_evidence=direction_evidence)
+        target = next(item for item in candidate["sections"] if item["section_key"] == "target")
+        baseline_target = next(item for item in baseline["sections"] if item["section_key"] == "target")
+        self.assertEqual(target["geometry"], baseline_target["geometry"])
+        self.assertIsNotNone(target["geometry"])
+        forward = target["directions"]["forward"]
+        reverse = target["directions"]["reverse"]
+        self.assertEqual(forward["geometry"]["travel_ordered_polyline"], forward_line)
+        self.assertEqual(reverse["geometry"]["travel_ordered_polyline"], reverse_line)
+        self.assertEqual(forward["geometry"]["status"], "VERIFIED")
+        self.assertEqual(forward["geometry"]["source"], "RIA")
+        self.assertEqual(forward["geometry"]["source_carriageway"], "A-2")
+        self.assertEqual(reverse["geometry"]["source_carriageway"], "A-2L")
+        self.assertEqual(forward["geometry"]["source_snapshot_sha256"], DIRECTION_GEOMETRY_SHA)
+        self.assertEqual(
+            candidate["source"]["sha256"]["direction_geometry_evidence_sha256"],
+            candidate_builder.hashlib.sha256(
+                candidate_builder.canonical_json(direction_evidence).encode("utf-8")
+            ).hexdigest(),
+        )
+        for field in ("status", "release_state", "cert_len_m", "cert_url", "cert_sha256", "gates", "direction_key"):
+            self.assertEqual(forward[field], baseline_target["directions"]["forward"][field])
+            self.assertEqual(reverse[field], baseline_target["directions"]["reverse"][field])
+        bundle, _, _ = publish_bundle.build_artifacts(candidate)
+        published = next(item for item in json.loads(bundle)["sections"] if item["section_key"] == "target")
+        self.assertEqual(published["directions"]["forward"]["geometry"]["travel_ordered_polyline"], forward_line)
+        self.assertEqual(published["directions"]["reverse"]["geometry"]["travel_ordered_polyline"], reverse_line)
+
+    def test_single_carriageway_direction_geometry_uses_shared_geometry(self) -> None:
+        """Use the verified shared line (forward and reversed) for single-carriageway sections."""
+        verification, kml, evidence = make_inputs()
+        forward_key, reverse_key = _section_direction_keys(verification, "target")
+        bogus_forward = [[10.0, 10.0], [10.01, 10.01]]
+        bogus_reverse = [[10.01, 10.01], [10.0, 10.0]]
+        direction_evidence = _direction_evidence({
+            forward_key: _direction_geometry_entry(bogus_forward, carriageway="1"),
+            reverse_key: _direction_geometry_entry(bogus_reverse, carriageway="1"),
+        })
+        candidate = _build(verification, kml, evidence, direction_geometry_evidence=direction_evidence)
+        target = next(item for item in candidate["sections"] if item["section_key"] == "target")
+        shared_polyline = target["geometry"]["normalized_polyline"]
+        forward_geometry = target["directions"]["forward"]["geometry"]
+        reverse_geometry = target["directions"]["reverse"]["geometry"]
+        self.assertEqual(forward_geometry["travel_ordered_polyline"], shared_polyline)
+        self.assertEqual(reverse_geometry["travel_ordered_polyline"], list(reversed(shared_polyline)))
+        self.assertEqual(forward_geometry["source"], "SHARED_GEOMETRY")
+        self.assertEqual(reverse_geometry["source"], "SHARED_GEOMETRY")
+        self.assertEqual(forward_geometry["source_snapshot_sha256"],
+                         candidate_builder.hashlib.sha256(kml.encode("utf-8")).hexdigest())
+        self.assertAlmostEqual(forward_geometry["geometry_len_m"], target["geometry"]["geometry_len_m"])
+        self.assertAlmostEqual(reverse_geometry["geometry_len_m"], target["geometry"]["geometry_len_m"])
+
+    def test_unverified_direction_evidence_is_not_attached(self) -> None:
+        """Leave direction geometry absent when provided evidence is not verified."""
+        for target_road in ("A-2", "I-1"):
+            with self.subTest(target_road=target_road):
+                verification, kml, evidence = make_inputs(target_road=target_road)
+                forward_key, reverse_key = _section_direction_keys(verification, "target")
+                carriageway = "A-2" if target_road == "A-2" else "1"
+                line = [[42.0, 23.0], [42.01, 23.0]]
+                direction_evidence = _direction_evidence({
+                    forward_key: _direction_geometry_entry(line, carriageway=carriageway, status="UNVERIFIED"),
+                    reverse_key: _direction_geometry_entry(list(reversed(line)), carriageway=carriageway, status="UNVERIFIED"),
+                })
+                baseline = _build(verification, kml, evidence)
+                candidate = _build(verification, kml, evidence, direction_geometry_evidence=direction_evidence)
+                target = next(item for item in candidate["sections"] if item["section_key"] == "target")
+                baseline_target = next(item for item in baseline["sections"] if item["section_key"] == "target")
+                self.assertNotIn("geometry", target["directions"]["forward"])
+                self.assertNotIn("geometry", target["directions"]["reverse"])
+                self.assertIn("DIRECTION_GEOMETRY_UNVERIFIED", target["reasons"])
+                self.assertEqual(target["release_state"], baseline_target["release_state"])
+                self.assertEqual(target["status"], baseline_target["status"])
+
+    def test_incomplete_pairs_and_malformed_direction_evidence_are_rejected(self) -> None:
+        """Fail closed on incomplete direction pairs, malformed coordinates, and bad provenance."""
+        verification, kml, evidence = make_inputs(target_road="A-2")
+        forward_key, reverse_key = _section_direction_keys(verification, "target")
+        line = [[42.0, 23.0], [42.01, 23.0]]
+        cases = [
+            ("incomplete", _direction_evidence({forward_key: _direction_geometry_entry(line)})),
+            ("empty_directions", _direction_evidence({})),
+            ("out_of_bounds", _direction_evidence({
+                forward_key: _direction_geometry_entry([[95.0, 23.0], [42.0, 23.0]]),
+                reverse_key: _direction_geometry_entry(line, carriageway="A-2L"),
+            })),
+            ("malformed_coords", _direction_evidence({
+                forward_key: _direction_geometry_entry("not-a-line"),
+                reverse_key: _direction_geometry_entry(line, carriageway="A-2L"),
+            })),
+            ("single_point", _direction_evidence({
+                forward_key: _direction_geometry_entry([[42.0, 23.0]]),
+                reverse_key: _direction_geometry_entry(line, carriageway="A-2L"),
+            })),
+            ("bad_sha", _direction_evidence({
+                forward_key: _direction_geometry_entry(line),
+                reverse_key: _direction_geometry_entry(line, carriageway="A-2L"),
+            }, snapshot_sha256="not-a-sha256")),
+            ("missing_source", {"schema_version": 1, "directions": {
+                forward_key: _direction_geometry_entry(line),
+                reverse_key: _direction_geometry_entry(line, carriageway="A-2L"),
+            }}),
+        ]
+        for label, direction_evidence in cases:
+            with self.subTest(case=label), self.assertRaises(candidate_builder.CandidateError):
+                _build(verification, kml, evidence, direction_geometry_evidence=direction_evidence)
+
+    def test_legacy_candidate_output_is_unchanged_without_direction_geometry_evidence(self) -> None:
+        """Keep legacy/v8 output identical when the optional direction geometry input is absent."""
+        verification, kml, evidence = make_inputs()
+        implicit = _build(verification, kml, evidence)
+        explicit = _build(verification, kml, evidence, direction_geometry_evidence=None)
+        self.assertEqual(candidate_builder.canonical_json(implicit), candidate_builder.canonical_json(explicit))
+        target = next(item for item in implicit["sections"] if item["section_key"] == "target")
+        self.assertNotIn("geometry", target["directions"]["forward"])
+        self.assertNotIn("geometry", target["directions"]["reverse"])
+        self.assertNotIn("direction_geometry_evidence_sha256", implicit["source"]["sha256"])
+
+    def test_live_f0443_f0448_direction_lines_are_separate_and_shared_geometry_is_preserved(self) -> None:
+        """Use the real F-0443/F-0448 per-direction RIA lines, never the hopped/opposite shared line."""
+        fixture = json.loads((FIXTURES / "direction-geometry-live-f0443-f0448.json").read_text(encoding="utf-8"))
+        verification, kml = _live_fixture_inputs(fixture)
+        entries = {}
+        for record in fixture["sections"]:
+            forward, reverse = record["forward"], record["reverse"]
+            road_code = record["road_code"]
+            entries[forward["direction_key"]] = _direction_geometry_entry(
+                record["forward_line"], carriageway=road_code, road_link_ids=[road_code]
+            )
+            entries[reverse["direction_key"]] = _direction_geometry_entry(
+                record["reverse_line"], carriageway=road_code + "L", road_link_ids=[road_code + "L"]
+            )
+        direction_evidence = _direction_evidence(
+            entries,
+            snapshot_sha256=fixture["provenance"]["snapshot_sha256"],
+            url=fixture["provenance"]["url"],
+            retrieved_at=fixture["provenance"]["retrieved_at"],
+        )
+        candidate = _build(verification, kml, None, direction_geometry_evidence=direction_evidence)
+        for record in fixture["sections"]:
+            section = next(item for item in candidate["sections"] if item["section_key"] == record["section_key"])
+            self.assertEqual(section["geometry"]["normalized_polyline"], record["legacy_shared_polyline"])
+            self.assertNotEqual(record["forward_line"], record["reverse_line"])
+            self.assertNotEqual(record["forward_line"], record["legacy_shared_polyline"])
+            self.assertNotEqual(record["reverse_line"], record["legacy_shared_polyline"])
+            self.assertEqual(
+                section["directions"]["forward"]["geometry"]["travel_ordered_polyline"],
+                record["forward_line"],
+            )
+            self.assertEqual(
+                section["directions"]["reverse"]["geometry"]["travel_ordered_polyline"],
+                record["reverse_line"],
+            )
+            self.assertEqual(
+                section["directions"]["forward"]["geometry"]["source_carriageway"],
+                record["road_code"],
+            )
+            self.assertEqual(
+                section["directions"]["reverse"]["geometry"]["source_carriageway"],
+                record["road_code"] + "L",
+            )
+        bundle, _, _ = publish_bundle.build_artifacts(candidate, allow_empty_legacy=True)
+        published = json.loads(bundle)
+        self.assertEqual(published["schema_version"], 1)
+        self.assertEqual(len(published["sections"]), 2)
+
+    def test_cli_accepts_optional_direction_geometry_evidence_file(self) -> None:
+        """Load optional direction geometry evidence through the CLI and record its digest."""
+        verification, kml, evidence = make_inputs(target_road="A-2")
+        forward_key, reverse_key = _section_direction_keys(verification, "target")
+        line = [[42.0, 23.0], [42.01, 23.0]]
+        direction_evidence = _direction_evidence({
+            forward_key: _direction_geometry_entry(line),
+            reverse_key: _direction_geometry_entry(list(reversed(line)), carriageway="A-2L"),
+        })
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            verification_path = root / "verification.json"
+            kml_path = root / "candidate.kml"
+            evidence_path = root / "certificates.json"
+            direction_path = root / "direction-geometry.json"
+            output_path = root / "candidate-v6.json"
+            verification_path.write_text(json.dumps(verification), encoding="utf-8")
+            kml_path.write_text(kml, encoding="utf-8")
+            evidence_path.write_text(json.dumps(evidence), encoding="utf-8")
+            direction_path.write_text(json.dumps(direction_evidence), encoding="utf-8")
+            stdout = io.StringIO()
+            with contextlib.redirect_stdout(stdout):
+                result = candidate_builder.main([
+                    "--verification", str(verification_path), "--kml", str(kml_path),
+                    "--certificate-evidence", str(evidence_path),
+                    "--direction-geometry-evidence", str(direction_path),
+                    "--output", str(output_path), "--write",
+                ])
+            self.assertEqual(result, 0)
+            written = json.loads(output_path.read_text(encoding="utf-8"))
+            target = next(item for item in written["sections"] if item["section_key"] == "target")
+            self.assertEqual(target["directions"]["forward"]["geometry"]["travel_ordered_polyline"], line)
+            self.assertEqual(written["source"]["paths"]["direction_geometry_evidence"], str(direction_path))
+            self.assertEqual(
+                written["source"]["sha256"]["direction_geometry_evidence_sha256"],
+                candidate_builder.hashlib.sha256(direction_path.read_bytes()).hexdigest(),
+            )
 
 
 if __name__ == "__main__":

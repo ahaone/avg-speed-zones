@@ -26,6 +26,7 @@ _STATUSES = {"CERTIFIED", "PENDING_VERIFICATION"}
 _RELEASE_STATES = {"ACTIVE", "UNDER_VERIFICATION", "QUARANTINED", "RETIRED"}
 _GATE_VALUES = {"PASS", "REVIEW", "UNVERIFIED", "QUARANTINE"}
 _GATE_NAMES = {"chainage", "ria", "length"}
+_DIRECTION_GEOMETRY_SOURCES = {"RIA", "SHARED_GEOMETRY"}
 _MAX_JSON_INTEGER = (1 << 53) - 1
 
 
@@ -173,6 +174,53 @@ def _validate_zone(zone: Any, index: int) -> None:
                  f"{prefix}.polyline[{point_index}] coordinates outside WGS84 bounds")
 
 
+def _validate_direction_geometry(geometry: Any, context: str) -> None:
+    """Validate optional per-direction geometry shape, WGS84 coordinates, and provenance."""
+    _require(isinstance(geometry, dict), f"{context} must be an object")
+    required = {
+        "status", "source", "source_snapshot_sha256", "source_carriageway",
+        "travel_ordered_polyline", "geometry_len_m", "start_heading",
+    }
+    _require(required.issubset(geometry),
+             f"{context} missing fields: {', '.join(sorted(required - geometry.keys()))}")
+    _require(geometry["status"] == "VERIFIED", f"{context}.status must be VERIFIED")
+    source = geometry["source"]
+    _require(isinstance(source, str) and source in _DIRECTION_GEOMETRY_SOURCES,
+             f"{context}.source has an invalid value")
+    digest = geometry["source_snapshot_sha256"]
+    _require(isinstance(digest, str) and _SHA256_RE.fullmatch(digest) is not None,
+             f"{context}.source_snapshot_sha256 must be a 64-character SHA-256; provenance incomplete")
+    carriageway = geometry["source_carriageway"]
+    _require(isinstance(carriageway, str) and bool(carriageway.strip()),
+             f"{context}.source_carriageway must be a non-empty string")
+    link_ids = geometry.get("source_road_link_ids")
+    if source == "RIA":
+        _require(isinstance(link_ids, list) and bool(link_ids)
+                 and all(isinstance(item, str) and bool(item.strip()) for item in link_ids),
+                 f"{context}.source_road_link_ids must be a non-empty array of RIA link ids")
+    else:
+        _require(isinstance(link_ids, list)
+                 and all(isinstance(item, str) and bool(item.strip()) for item in link_ids),
+                 f"{context}.source_road_link_ids must be an array of strings")
+    polyline = geometry["travel_ordered_polyline"]
+    _require(isinstance(polyline, list) and len(polyline) >= 2,
+             f"{context}.travel_ordered_polyline must contain at least two coordinates")
+    for point_index, point in enumerate(polyline):
+        _require(isinstance(point, list) and len(point) == 2,
+                 f"{context}.travel_ordered_polyline[{point_index}] must be [latitude, longitude]")
+        lat, lon = point
+        _require(_is_number(lat) and _is_number(lon),
+                 f"{context}.travel_ordered_polyline[{point_index}] coordinates must be finite numbers")
+        _require(-90 <= lat <= 90 and -180 <= lon <= 180,
+                 f"{context}.travel_ordered_polyline[{point_index}] coordinates outside WGS84 bounds")
+    length = geometry["geometry_len_m"]
+    _require(_is_number(length) and length > 0,
+             f"{context}.geometry_len_m must be a positive finite number")
+    heading = geometry["start_heading"]
+    _require(_is_number(heading) and 0 <= heading < 360,
+             f"{context}.start_heading must be a finite number from 0 inclusive to 360 exclusive")
+
+
 def _direction_is_publishable(direction: dict[str, Any]) -> bool:
     """Return true only for an active, certified, evidence-bound, all-pass direction."""
     length = direction.get("cert_len_m")
@@ -224,6 +272,8 @@ def _validate_direction(direction: Any, context: str, allow_uncertified_active: 
             _require(evidence_complete, f"{context} cannot be ACTIVE without certificate evidence")
             _require(all(gates[name] == "PASS" for name in _GATE_NAMES),
                      f"{context} cannot be ACTIVE unless all gates PASS")
+    if "geometry" in direction:
+        _validate_direction_geometry(direction["geometry"], f"{context}.geometry")
 
 
 def _validate_section(section: Any, index: int, allow_uncertified_active: bool = False) -> set[str]:
@@ -241,6 +291,11 @@ def _validate_section(section: Any, index: int, allow_uncertified_active: bool =
     direction_ids = set(directions)
     for direction_name, direction in directions.items():
         _validate_direction(direction, f"{prefix}.directions.{direction_name}", allow_uncertified_active)
+    geometry_directions = {name for name, direction in directions.items() if "geometry" in direction}
+    _require(
+        not geometry_directions or (direction_ids == {"forward", "reverse"} and len(geometry_directions) == 2),
+        f"{prefix} direction geometry must be a complete forward/reverse pair",
+    )
     if direction_ids != {"forward", "reverse"}:
         only = next(iter(directions.values()))
         _require(only["release_state"] in {"UNDER_VERIFICATION", "QUARANTINED"},

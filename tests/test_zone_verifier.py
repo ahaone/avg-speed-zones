@@ -8,11 +8,128 @@ import unittest
 from pathlib import Path
 
 from tools.bgtoll_inventory import parse_inventory
-from tools.zone_verifier import ChainageIndex, build_report, load_ria_road_links, map_road_code, verify_inventory
+from tools.zone_verifier import (
+    ChainageIndex,
+    build_report,
+    evaluate_direction_geometry,
+    load_ria_road_links,
+    map_road_code,
+    validate_direction_geometry_evidence,
+    verify_inventory,
+)
 
 
 ROOT = Path(__file__).resolve().parents[1]
 ARCHIVE = ROOT / "data" / "bgtoll-vaprosi-i-otgovori.html"
+FIXTURES = Path(__file__).resolve().parent / "fixtures"
+DIRECTION_SHA = "f" * 64
+
+
+def direction_evidence_doc(entries: dict, *, snapshot_sha256: str = DIRECTION_SHA) -> dict:
+    """Build a provenance-bearing direction geometry evidence document for verifier tests."""
+    return {
+        "schema_version": 1,
+        "source": {
+            "url": "https://example.invalid/roadlinks.gml",
+            "snapshot_sha256": snapshot_sha256,
+            "retrieved_at": "2026-12-30T21:07:00Z",
+        },
+        "directions": entries,
+    }
+
+
+def direction_evidence_entry(
+    key: str, line: list, *, carriageway: str, status: str = "VERIFIED"
+) -> tuple[str, dict]:
+    """Build one direction geometry evidence entry."""
+    return key, {
+        "status": status,
+        "travel_ordered_polyline": line,
+        "source_road_link_ids": [carriageway],
+        "source_carriageway": carriageway,
+    }
+
+
+def straight_line(start_lat: float, end_lat: float, lon: float, points: int = 3) -> list:
+    """Interpolate a straight north/south polyline at a fixed longitude."""
+    return [
+        [start_lat + (end_lat - start_lat) * index / (points - 1), lon]
+        for index in range(points)
+    ]
+
+
+def synthetic_report(
+    road_code: str = "A-1",
+    *,
+    span_m: int = 2000,
+    declared_span_m: int | None = None,
+    low: dict | None = None,
+    high: dict | None = None,
+    section_key: str = "section-syn",
+) -> dict:
+    """Build a minimal verification report for one section with forward/reverse rows."""
+    start_lat = 42.0
+    end_lat = 42.0 + span_m / 111_194.9
+    base_lon = 23.0 if road_code not in {"A-1", "A-2", "A-3", "A-4", "A-6"} else 23.0002
+    low = low or {"lat": start_lat, "lon": base_lon}
+    high = high or {"lat": end_lat, "lon": base_lon}
+    forward_key, reverse_key = f"{section_key}:forward", f"{section_key}:reverse"
+    span_value = declared_span_m if declared_span_m is not None else span_m
+    sections = [{
+        "section_key": section_key,
+        "road_code": road_code,
+        "declared_span_m": span_value,
+        "directions": [
+            {
+                "direction_key": forward_key,
+                "start_chainage_m": 0,
+                "end_chainage_m": span_value,
+                "start_label": "Alpha",
+                "end_label": "Beta",
+            },
+            {
+                "direction_key": reverse_key,
+                "start_chainage_m": span_value,
+                "end_chainage_m": 0,
+                "start_label": "Beta",
+                "end_label": "Alpha",
+            },
+        ],
+    }]
+    rows = [
+        {
+            "direction_key": forward_key,
+            "section_key": section_key,
+            "mapped_coordinates": {"start": low, "end": high},
+        },
+        {
+            "direction_key": reverse_key,
+            "section_key": section_key,
+            "mapped_coordinates": {"start": high, "end": low},
+        },
+    ]
+    return {"summary": {"rows": 2, "sections": 1}, "rows": rows, "sections": sections}
+
+
+def paired_fixture() -> tuple[dict, dict, dict]:
+    """Return report, RIA links, and valid evidence for a synthetic paired A-1 section."""
+    report = synthetic_report()
+    line_length = 2000.0 / 111_194.9
+    forward_line = straight_line(42.0, 42.0 + line_length, 23.0002)
+    reverse_line = straight_line(42.0 + line_length, 42.0, 23.0)
+    links = {"A-1": [tuple(tuple(point) for point in forward_line)],
+             "A-1L": [tuple(tuple(point) for point in reverse_line)]}
+    forward_key, reverse_key = "section-syn:forward", "section-syn:reverse"
+    evidence = direction_evidence_doc(dict([
+        direction_evidence_entry(forward_key, forward_line, carriageway="A-1"),
+        direction_evidence_entry(reverse_key, reverse_line, carriageway="A-1L"),
+    ]))
+    return report, links, evidence
+
+
+def _violation_codes(result: dict) -> set[str]:
+    """Return the set of violation codes from an evaluation report."""
+    return {item["code"] for item in result["violations"]}
 
 
 def paired_inventory(road: str = "I-1", start: str = "Alpha (км 0+000)", end: str = "Beta (км 1+000)") -> dict:
@@ -262,6 +379,17 @@ class RiaAlignmentTests(unittest.TestCase):
         self.assertEqual(result["sections"][0]["ria_alignment"], "OK")
         self.assertEqual(result["sections"][0]["ria_road_link_ids"], ["I-1 (E-79)"])
 
+    def test_synthetic_gml_decimal_comma_positions_are_parsed(self) -> None:
+        """Normalize the live RIA snapshot's decimal commas inside posList coordinates."""
+        xml = ria_xml("I-1", ((42.0, 23.0), (42.01, 23.0))).replace(
+            "42.0 23.0 42.01 23.0", "42,0 23,0 42,01 23,0"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "roadlinks.gml"
+            path.write_text(xml, encoding="utf-8")
+            links = load_ria_road_links(path)
+        self.assertEqual(links["I-1"], [((42.0, 23.0), (42.01, 23.0))])
+
     def test_synthetic_gml_does_not_match_road_code_prefix_collision(self) -> None:
         """Reject a similarly named local link with an extra road-class suffix."""
         result = self.verify_with_gml(((42.0, 23.0), (42.01, 23.0)), "I-1L нов")
@@ -279,6 +407,262 @@ class RiaAlignmentTests(unittest.TestCase):
         result = verify_inventory(inventory, chainage, ria_links={})
         self.assertEqual(result["sections"][0]["ria_alignment"], "ROAD_NOT_FOUND")
         self.assertIn("RIA_ROAD_NOT_FOUND", result["sections"][0]["reasons"])
+
+
+class DirectionGeometryVerifierTests(unittest.TestCase):
+    """Validate per-direction RIA geometry gates and v8 absence compatibility."""
+
+    def load_live_record(self, section_key: str) -> dict:
+        """Load one real-section record from the committed F-0443/F-0448 fixture."""
+        fixture = json.loads((FIXTURES / "direction-geometry-live-f0443-f0448.json").read_text(encoding="utf-8"))
+        return next(item for item in fixture["sections"] if item["section_key"] == section_key)
+
+    def live_fixture_parts(self, record: dict) -> tuple[dict, dict, dict]:
+        """Build report, RIA links, and evidence template for one live fixture section."""
+        forward, reverse = record["forward"], record["reverse"]
+        low, high = record["mapped_coordinates"]["low"], record["mapped_coordinates"]["high"]
+        section_key = record["section_key"]
+        report = {
+            "summary": {"rows": 2, "sections": 1},
+            "sections": [{
+                "section_key": section_key,
+                "road_code": record["road_code"],
+                "declared_span_m": record["declared_span_m"],
+                "directions": [
+                    {
+                        "direction_key": forward["direction_key"],
+                        "start_chainage_m": forward["start_chainage_m"],
+                        "end_chainage_m": forward["end_chainage_m"],
+                    },
+                    {
+                        "direction_key": reverse["direction_key"],
+                        "start_chainage_m": reverse["start_chainage_m"],
+                        "end_chainage_m": reverse["end_chainage_m"],
+                    },
+                ],
+            }],
+            "rows": [
+                {"direction_key": forward["direction_key"], "section_key": section_key,
+                 "mapped_coordinates": {"start": low, "end": high}},
+                {"direction_key": reverse["direction_key"], "section_key": section_key,
+                 "mapped_coordinates": {"start": high, "end": low}},
+            ],
+        }
+        links = {
+            record["road_code"]: [tuple(tuple(point) for point in record["forward_line"])],
+            record["road_code"] + "L": [tuple(tuple(point) for point in record["reverse_line"])],
+        }
+        return report, links, {
+            forward["direction_key"]: direction_evidence_entry(
+                forward["direction_key"], record["forward_line"], carriageway=record["road_code"]
+            )[1],
+            reverse["direction_key"]: direction_evidence_entry(
+                reverse["direction_key"], record["reverse_line"], carriageway=record["road_code"] + "L"
+            )[1],
+        }
+
+    def test_valid_paired_direction_geometry_passes_all_gates(self) -> None:
+        """Accept paired A-n/A-nL lines on the correct carriageway with zero lateral and side errors."""
+        report, links, evidence = paired_fixture()
+        result = evaluate_direction_geometry(report, evidence, links)
+        self.assertTrue(result["valid"], result["violations"])
+        self.assertEqual(result["summary"]["violations"], 0)
+        self.assertEqual(result["summary"]["side_violations"], 0)
+        section = result["sections"]["section-syn"]
+        self.assertTrue(section["paired"])
+        forward = section["directions"]["forward"]
+        reverse = section["directions"]["reverse"]
+        self.assertLessEqual(forward["median_lateral_m"], 0.2)
+        self.assertLessEqual(forward["max_lateral_m"], 2.5)
+        self.assertLess(section["side_dot_m"], 0.0)
+        self.assertAlmostEqual(forward["geometry_len_m"], 2000.0, delta=5.0)
+        self.assertAlmostEqual(reverse["geometry_len_m"], 2000.0, delta=5.0)
+        validated = validate_direction_geometry_evidence(report, evidence, links)
+        self.assertTrue(validated["valid"])
+
+    def test_v8_without_direction_fields_remains_valid_but_inapplicable(self) -> None:
+        """Treat absent direction geometry evidence as legacy/v8-compatible, not a failure."""
+        report, links, _ = paired_fixture()
+        result = evaluate_direction_geometry(report, None, links)
+        self.assertTrue(result["valid"])
+        self.assertFalse(result["applicable"])
+        self.assertEqual(result["violations"], [])
+        validated = validate_direction_geometry_evidence(report, None, links)
+        self.assertFalse(validated["applicable"])
+
+    def test_missing_unverified_malformed_and_incomplete_evidence_fail(self) -> None:
+        """Fail on missing/unverified evidence, malformed coordinates, incomplete pairs and bad provenance."""
+        report, links, evidence = paired_fixture()
+        forward_key, reverse_key = "section-syn:forward", "section-syn:reverse"
+        forward_line = evidence["directions"][forward_key]["travel_ordered_polyline"]
+        reverse_line = evidence["directions"][reverse_key]["travel_ordered_polyline"]
+        cases = [
+            ("missing", direction_evidence_doc({forward_key: evidence["directions"][forward_key]}),
+             "MISSING_DIRECTION_GEOMETRY_EVIDENCE"),
+            ("unverified", direction_evidence_doc({
+                forward_key: direction_evidence_entry(forward_key, forward_line, carriageway="A-1", status="UNVERIFIED")[1],
+                reverse_key: evidence["directions"][reverse_key],
+            }), "UNVERIFIED_DIRECTION_GEOMETRY"),
+            ("malformed", direction_evidence_doc({
+                forward_key: direction_evidence_entry(forward_key, [[95.0, 23.0], [42.0, 23.0]], carriageway="A-1")[1],
+                reverse_key: evidence["directions"][reverse_key],
+            }), "MALFORMED_DIRECTION_COORDINATES"),
+            ("bad_sha", direction_evidence_doc(evidence["directions"], snapshot_sha256="bad"),
+             "EVIDENCE_PROVENANCE_INVALID"),
+            ("missing_provenance", {"schema_version": 1, "directions": evidence["directions"]},
+             "EVIDENCE_PROVENANCE_INVALID"),
+        ]
+        for label, candidate_evidence, expected_code in cases:
+            with self.subTest(case=label):
+                result = evaluate_direction_geometry(report, candidate_evidence, links)
+                self.assertFalse(result["valid"])
+                self.assertIn(expected_code, _violation_codes(result))
+                with self.assertRaises(ValueError):
+                    validate_direction_geometry_evidence(report, candidate_evidence, links)
+        result = evaluate_direction_geometry(report, evidence, None)
+        self.assertFalse(result["valid"])
+        self.assertIn("RIA_EVIDENCE_MISSING", _violation_codes(result))
+
+    def test_f0443_shared_line_hopping_carriageways_is_rejected_and_per_direction_lines_pass(self) -> None:
+        """Reproduce F-0443 red on the hopped shared line, then green on separate A-1/A-1L lines."""
+        record = self.load_live_record("section-8c8c52d0fb1588fd54e2")
+        report, links, entries = self.live_fixture_parts(record)
+        forward_key = record["forward"]["direction_key"]
+        reverse_key = record["reverse"]["direction_key"]
+        hopped = dict(entries)
+        hopped[forward_key] = direction_evidence_entry(
+            forward_key, record["legacy_shared_polyline"], carriageway="A-1"
+        )[1]
+        red = evaluate_direction_geometry(report, direction_evidence_doc(hopped), links)
+        self.assertFalse(red["valid"])
+        self.assertIn("CARRIAGEWAY_SWITCH", _violation_codes(red))
+        green = evaluate_direction_geometry(report, direction_evidence_doc(entries), links)
+        self.assertTrue(green["valid"], green["violations"])
+        self.assertEqual(green["summary"]["side_violations"], 0)
+
+    def test_short_carriageway_deviation_under_150m_is_ignored_for_switch_gate(self) -> None:
+        """Ignore carriageway noise runs shorter than 150 m rather than flagging a switch."""
+        report, links, evidence = paired_fixture()
+        forward_key = "section-syn:forward"
+        reverse_line = evidence["directions"]["section-syn:reverse"]["travel_ordered_polyline"]
+        delta = 2000.0 / 111_194.9
+        line = [
+            [42.0, 23.0002],
+            [42.0 + delta * 0.4, 23.0002],
+            [42.0 + delta * 0.4, 23.0],
+            [42.0 + delta * 0.45, 23.0],
+            [42.0 + delta * 0.45, 23.0002],
+            [42.0 + delta, 23.0002],
+        ]
+        evidence["directions"][forward_key] = direction_evidence_entry(
+            forward_key, line, carriageway="A-1"
+        )[1]
+        result = evaluate_direction_geometry(report, evidence, links)
+        self.assertNotIn("CARRIAGEWAY_SWITCH", _violation_codes(result))
+
+    def test_f0448_forward_on_a3l_is_rejected_and_per_direction_lines_pass(self) -> None:
+        """Reproduce F-0448 red when the forward line sits on A-3L, then green with A-3/A-3L lines."""
+        record = self.load_live_record("section-cfa194d49715190d1f97")
+        report, links, entries = self.live_fixture_parts(record)
+        forward_key = record["forward"]["direction_key"]
+        wrong = dict(entries)
+        wrong[forward_key] = direction_evidence_entry(
+            forward_key, record["legacy_shared_polyline"], carriageway="A-3"
+        )[1]
+        red = evaluate_direction_geometry(report, direction_evidence_doc(wrong), links)
+        self.assertFalse(red["valid"])
+        self.assertIn("WRONG_CARRIAGEWAY", _violation_codes(red))
+        green = evaluate_direction_geometry(report, direction_evidence_doc(entries), links)
+        self.assertTrue(green["valid"], green["violations"])
+
+    def test_lateral_median_and_max_limits(self) -> None:
+        """Accept lateral <=0.2 m median and <=2.5 m max; reject values above either threshold."""
+        for offset_m, expected_code in ((0.15, None), (0.4, "LATERAL_MEDIAN_EXCEEDED"), (3.0, "LATERAL_MAX_EXCEEDED")):
+            with self.subTest(offset_m=offset_m):
+                report, links, evidence = paired_fixture()
+                forward_key = "section-syn:forward"
+                line = [list(point) for point in evidence["directions"][forward_key]["travel_ordered_polyline"]]
+                long_delta = offset_m / (111_320.0 * math.cos(math.radians(42.0)))
+                for point in line:
+                    point[1] += long_delta
+                evidence["directions"][forward_key] = direction_evidence_entry(
+                    forward_key, line, carriageway="A-1"
+                )[1]
+                result = evaluate_direction_geometry(report, evidence, links)
+                if expected_code is None:
+                    self.assertTrue(result["valid"], result["violations"])
+                else:
+                    self.assertIn(expected_code, _violation_codes(result))
+                forward = result["sections"]["section-syn"]["directions"]["forward"]
+                self.assertAlmostEqual(forward["median_lateral_m"], offset_m, delta=0.05)
+
+    def test_declared_length_over_one_km_must_be_within_five_percent(self) -> None:
+        """Gate declared spans over 1 km at +/-5% and skip shorter spans."""
+        report, links, evidence = paired_fixture()
+        within = evaluate_direction_geometry(
+            synthetic_report(declared_span_m=2050), evidence, links
+        )
+        self.assertNotIn("DIRECTION_LENGTH_OUT_OF_TOLERANCE", _violation_codes(within))
+        outside = evaluate_direction_geometry(
+            synthetic_report(declared_span_m=2300), evidence, links
+        )
+        self.assertIn("DIRECTION_LENGTH_OUT_OF_TOLERANCE", _violation_codes(outside))
+        short_report = synthetic_report(span_m=900, declared_span_m=900)
+        short_links = {"A-1": [tuple(tuple(p) for p in straight_line(42.0, 42.0 + 900 / 111_194.9, 23.0002))],
+                       "A-1L": [tuple(tuple(p) for p in straight_line(42.0 + 900 / 111_194.9, 42.0, 23.0))]}
+        short_evidence = direction_evidence_doc(dict([
+            direction_evidence_entry("section-syn:forward",
+                                     straight_line(42.0, 42.0 + 900 / 111_194.9, 23.0002), carriageway="A-1"),
+            direction_evidence_entry("section-syn:reverse",
+                                     straight_line(42.0 + 900 / 111_194.9, 42.0, 23.0), carriageway="A-1L"),
+        ]))
+        short = evaluate_direction_geometry(short_report, short_evidence, short_links)
+        self.assertNotIn("DIRECTION_LENGTH_OUT_OF_TOLERANCE", _violation_codes(short))
+
+    def test_repeated_edges_and_turns_over_150_degrees_reject_loop_but_clean_single_line_passes(self) -> None:
+        """Reject a moravitsa-style out-and-back loop; accept a clean single-carriageway line."""
+        report = synthetic_report("4", span_m=4000, declared_span_m=4000, section_key="section-i4")
+        clean_line = straight_line(42.0, 42.0 + 4000 / 111_194.9, 23.0, points=5)
+        loop_line = [
+            [42.0, 23.0],
+            [42.0 + 1000 / 111_194.9, 23.0],
+            [42.0 + 2000 / 111_194.9, 23.0],
+            [42.0 + 1000 / 111_194.9, 23.0],
+            [42.0, 23.0],
+            [42.0 + 1000 / 111_194.9, 23.0],
+            [42.0 + 2000 / 111_194.9, 23.0],
+            [42.0 + 3000 / 111_194.9, 23.0],
+            [42.0 + 4000 / 111_194.9, 23.0],
+        ]
+        links = {"I-4": [tuple(tuple(point) for point in clean_line)]}
+        clean_evidence = direction_evidence_doc(dict([
+            direction_evidence_entry("section-i4:forward", clean_line, carriageway="I-4"),
+            direction_evidence_entry("section-i4:reverse", list(reversed(clean_line)), carriageway="I-4"),
+        ]))
+        green = evaluate_direction_geometry(report, clean_evidence, links)
+        self.assertTrue(green["valid"], green["violations"])
+        self.assertFalse(green["sections"]["section-i4"]["paired"])
+        loop_evidence = direction_evidence_doc(dict([
+            direction_evidence_entry("section-i4:forward", loop_line, carriageway="I-4"),
+            direction_evidence_entry("section-i4:reverse", list(reversed(loop_line)), carriageway="I-4"),
+        ]))
+        red = evaluate_direction_geometry(report, loop_evidence, links)
+        self.assertFalse(red["valid"])
+        codes = _violation_codes(red)
+        self.assertIn("REPEATED_EDGE", codes)
+        self.assertIn("TURN_EXCEEDS_150", codes)
+
+    def test_reversed_travel_order_fails_heading_travel_gate(self) -> None:
+        """Reject a direction line whose start/end are swapped relative to its official row."""
+        report, links, evidence = paired_fixture()
+        forward_key = "section-syn:forward"
+        forward_line = evidence["directions"][forward_key]["travel_ordered_polyline"]
+        evidence["directions"][forward_key] = direction_evidence_entry(
+            forward_key, list(reversed(forward_line)), carriageway="A-1"
+        )[1]
+        result = evaluate_direction_geometry(report, evidence, links)
+        self.assertFalse(result["valid"])
+        self.assertIn("DIRECTION_TRAVEL_ORDER", _violation_codes(result))
 
 
 if __name__ == "__main__":

@@ -16,9 +16,9 @@ from typing import Any
 import xml.etree.ElementTree as ET
 
 try:
-    from .zone_verifier import EARTH_RADIUS_M, map_road_code
+    from .zone_verifier import EARTH_RADIUS_M, map_road_code, parse_direction_geometry_evidence
 except ImportError:
-    from zone_verifier import EARTH_RADIUS_M, map_road_code
+    from zone_verifier import EARTH_RADIUS_M, map_road_code, parse_direction_geometry_evidence
 
 
 ENDPOINT_MATCH_TOLERANCE_M = 500.0
@@ -583,6 +583,54 @@ def _geometry_length_m(vertices: list[list[float]]) -> float:
     return total
 
 
+def _travel_length_m(points: list[list[float]]) -> float:
+    """Compute geodesic length over every travel-ordered [lat, lon] segment."""
+    total = 0.0
+    for first, second in zip(points, points[1:]):
+        total += _haversine_m(
+            {"lat": first[0], "lon": first[1]},
+            {"lat": second[0], "lon": second[1]},
+        )
+    return total
+
+
+def _direction_geometry_from_evidence(
+    entry: dict[str, Any], source_info: dict[str, Any]
+) -> dict[str, Any]:
+    """Build a verified publisher-compatible direction geometry from RIA evidence."""
+    points = [[float(point[0]), float(point[1])] for point in entry["travel_ordered_polyline"]]
+    return {
+        "status": "VERIFIED",
+        "source": "RIA",
+        "source_snapshot_sha256": source_info["snapshot_sha256"],
+        "source_road_link_ids": list(entry["source_road_link_ids"]),
+        "source_carriageway": entry["source_carriageway"],
+        "travel_ordered_polyline": points,
+        "geometry_len_m": _travel_length_m(points),
+        "start_heading": _bearing_degrees(points),
+    }
+
+
+def _shared_direction_geometry(
+    geometry: dict[str, Any], direction_name: str, kml_sha256: str
+) -> dict[str, Any]:
+    """Build a verified direction geometry from the verified single-carriageway shared line."""
+    shared = geometry["normalized_polyline"]
+    ordered = [[float(point[0]), float(point[1])] for point in shared]
+    if direction_name == "reverse":
+        ordered.reverse()
+    return {
+        "status": "VERIFIED",
+        "source": "SHARED_GEOMETRY",
+        "source_snapshot_sha256": kml_sha256,
+        "source_road_link_ids": [],
+        "source_carriageway": "SHARED",
+        "travel_ordered_polyline": ordered,
+        "geometry_len_m": geometry["geometry_len_m"],
+        "start_heading": _bearing_degrees(ordered),
+    }
+
+
 def _direction_record(
     identity: dict[str, Any],
     record: dict[str, Any],
@@ -591,6 +639,7 @@ def _direction_record(
     issues: list[str],
     certificate: dict[str, Any],
     allow_uncertified_active: bool = False,
+    direction_geometry: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
     """Build one publisher-compatible directional record with independent gates."""
     source_direction = record["direction"]
@@ -684,7 +733,7 @@ def _direction_record(
         release_state = "UNDER_VERIFICATION"
 
     name_bg = f"{record['start_label']} – {record['end_label']}"
-    return {
+    direction_record = {
         "name_bg": name_bg,
         "status": status,
         "release_state": release_state,
@@ -710,6 +759,9 @@ def _direction_record(
             "reasons": sorted(set(reasons)),
         },
     }
+    if direction_geometry is not None:
+        direction_record["geometry"] = direction_geometry
+    return direction_record
 
 
 def _validate_report_inventory(
@@ -787,6 +839,8 @@ def build_candidate(
     kml_sha256: str | None = None,
     certificate_evidence_sha256: str | None = None,
     allow_uncertified_active: bool = False,
+    direction_geometry_evidence: dict[str, Any] | None = None,
+    direction_geometry_evidence_sha256: str | None = None,
 ) -> dict[str, Any]:
     """Assemble auditable held/active candidate records from verified local evidence."""
     if not isinstance(verification, dict):
@@ -797,6 +851,15 @@ def build_candidate(
     section_keys = [identity["section_key"] for identity in identities]
     if len(set(section_keys)) != len(source_sections):
         raise CandidateError("Phase 2 section keys are not unique")
+    direction_evidence_parsed: dict[str, Any] | None = None
+    if direction_geometry_evidence is not None:
+        try:
+            direction_evidence_parsed = parse_direction_geometry_evidence(direction_geometry_evidence)
+        except ValueError as error:
+            raise CandidateError(f"direction geometry evidence: {error}") from error
+    if kml_sha256 is None:
+        kml_bytes = kml if isinstance(kml, bytes) else kml.encode("utf-8")
+        kml_sha256 = hashlib.sha256(kml_bytes).hexdigest()
     parsed = parse_kml(kml)
     lines_by_section, issues_by_section = _match_lines(parsed, identities)
     evidence_by_key, unmapped_evidence = _certificate_index(certificate_evidence)
@@ -864,6 +927,41 @@ def build_candidate(
         named_directions = _initial_direction_names(identity)
         if set(named_directions) != {"forward", "reverse"}:
             section_issues.append("OFFICIAL_DIRECTION_MAPPING_UNPROVEN")
+        direction_geometry_by_name: dict[str, dict[str, Any]] = {}
+        if direction_evidence_parsed is not None:
+            evidence_source = direction_evidence_parsed["source"]
+            evidence_directions = direction_evidence_parsed["directions"]
+            present: dict[str, tuple[str, dict[str, Any]]] = {}
+            for direction_name in ("forward", "reverse"):
+                record = named_directions.get(direction_name)
+                if record is None:
+                    continue
+                entry = evidence_directions.get(record["direction_key"])
+                if entry is not None:
+                    present[direction_name] = (record["direction_key"], entry)
+            if len(present) == 1:
+                raise CandidateError(f"incomplete direction geometry pair for {key}")
+            paired_section = isinstance(identity["road_code"], str) and identity["road_code"].startswith("A-")
+            if paired_section:
+                if len(present) == 2 and all(
+                    present[name][1].get("status") == "VERIFIED" for name in ("forward", "reverse")
+                ):
+                    for direction_name in ("forward", "reverse"):
+                        direction_geometry_by_name[direction_name] = _direction_geometry_from_evidence(
+                            present[direction_name][1], evidence_source
+                        )
+                else:
+                    section_issues.append("DIRECTION_GEOMETRY_UNVERIFIED")
+            else:
+                if len(present) == 2 and not all(
+                    present[name][1].get("status") == "VERIFIED" for name in ("forward", "reverse")
+                ):
+                    section_issues.append("DIRECTION_GEOMETRY_UNVERIFIED")
+                elif geometry is not None and geometry.get("orientation_status") == "PROVEN_LOW_TO_HIGH":
+                    for direction_name in ("forward", "reverse"):
+                        direction_geometry_by_name[direction_name] = _shared_direction_geometry(
+                            geometry, direction_name, kml_sha256
+                        )
         direction_records: dict[str, dict[str, Any]] = {}
         for direction_name in ("forward", "reverse"):
             record = named_directions.get(direction_name)
@@ -876,6 +974,7 @@ def build_candidate(
             direction_records[direction_name] = _direction_record(
                 identity, record, direction_name, geometry, direction_issues, certificate,
                 allow_uncertified_active=allow_uncertified_active,
+                direction_geometry=direction_geometry_by_name.get(direction_name),
             )
 
         direction_states = [item["release_state"] for item in direction_records.values()]
@@ -974,12 +1073,13 @@ def build_candidate(
         raise CandidateError("Phase 2 verification must include a valid source_sha256")
     if verification_sha256 is None:
         verification_sha256 = hashlib.sha256(_canonical_json(verification).encode("utf-8")).hexdigest()
-    if kml_sha256 is None:
-        kml_bytes = kml if isinstance(kml, bytes) else kml.encode("utf-8")
-        kml_sha256 = hashlib.sha256(kml_bytes).hexdigest()
     if certificate_evidence_sha256 is None and certificate_evidence is not None:
         certificate_evidence_sha256 = hashlib.sha256(
             _canonical_json(certificate_evidence).encode("utf-8")
+        ).hexdigest()
+    if direction_geometry_evidence_sha256 is None and direction_geometry_evidence is not None:
+        direction_geometry_evidence_sha256 = hashlib.sha256(
+            _canonical_json(direction_geometry_evidence).encode("utf-8")
         ).hexdigest()
     source_hashes = {
         "verification_sha256": verification_sha256,
@@ -988,18 +1088,24 @@ def build_candidate(
         "km_points_sha256": verification.get("km_points_sha256"),
         "ria_road_links_sha256": verification.get("ria_road_links_sha256"),
     }
+    source_paths = {
+        "verification": str(verification.get("verification_path") or ""),
+        "kml": str(verification.get("kml_path") or ""),
+        "bgtoll_snapshot": str(source_path or ""),
+        "km_points": str(verification.get("km_points_path") or ""),
+        "ria_road_links": str(verification.get("ria_road_links_path") or ""),
+    }
+    if direction_geometry_evidence is not None:
+        source_hashes["direction_geometry_evidence_sha256"] = direction_geometry_evidence_sha256
+        source_paths["direction_geometry_evidence"] = str(
+            verification.get("direction_geometry_evidence_path") or ""
+        )
     source = {
         "url": str(source_path or "phase2:zone_verifier"),
         "snapshot_sha256": source_digest,
         "retrieved_at": verification.get("generated_at") or generated_at,
         "sha256": source_hashes,
-        "paths": {
-            "verification": str(verification.get("verification_path") or ""),
-            "kml": str(verification.get("kml_path") or ""),
-            "bgtoll_snapshot": str(source_path or ""),
-            "km_points": str(verification.get("km_points_path") or ""),
-            "ria_road_links": str(verification.get("ria_road_links_path") or ""),
-        },
+        "paths": source_paths,
     }
     status_counts = Counter(
         direction["status"]
@@ -1065,6 +1171,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--verification", required=True, type=Path, help="Phase 2 JSON report")
     parser.add_argument("--kml", required=True, type=Path, help="local official KML snapshot")
     parser.add_argument("--certificate-evidence", type=Path, help="optional Phase 3b certificate evidence JSON")
+    parser.add_argument("--direction-geometry-evidence", type=Path,
+                        help="optional per-direction RIA geometry evidence JSON keyed by direction_key")
     parser.add_argument("--output", required=True, type=Path, help="candidate output path (not written unless --write)")
     parser.add_argument("--bundle-version", default="v5", help="schema-1 bundle version (default: v5)")
     parser.add_argument("--allow-uncertified-active", action="store_true", help="use the owner-approved table + chainage + KML advisory gate")
@@ -1080,6 +1188,10 @@ def main(argv: list[str] | None = None) -> int:
         certificate_bytes = None
         if args.certificate_evidence is not None:
             certificate_evidence, certificate_bytes = _load_json(args.certificate_evidence)
+        direction_geometry_evidence = None
+        direction_bytes = None
+        if args.direction_geometry_evidence is not None:
+            direction_geometry_evidence, direction_bytes = _load_json(args.direction_geometry_evidence)
         candidate = build_candidate(
             verification,
             kml_bytes,
@@ -1089,12 +1201,18 @@ def main(argv: list[str] | None = None) -> int:
             kml_sha256=hashlib.sha256(kml_bytes).hexdigest(),
             certificate_evidence_sha256=(hashlib.sha256(certificate_bytes).hexdigest() if certificate_bytes is not None else None),
             allow_uncertified_active=args.allow_uncertified_active,
+            direction_geometry_evidence=direction_geometry_evidence,
+            direction_geometry_evidence_sha256=(
+                hashlib.sha256(direction_bytes).hexdigest() if direction_bytes is not None else None
+            ),
         )
         candidate["source"]["paths"].update({
             "verification": str(args.verification),
             "kml": str(args.kml),
             "certificate_evidence": str(args.certificate_evidence or ""),
         })
+        if args.direction_geometry_evidence is not None:
+            candidate["source"]["paths"]["direction_geometry_evidence"] = str(args.direction_geometry_evidence)
         wrote = False
         if args.write:
             args.output.parent.mkdir(parents=True, exist_ok=True)
