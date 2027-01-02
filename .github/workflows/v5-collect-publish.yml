@@ -73,11 +73,13 @@ jobs:
           mkdir -p work
           python3 src/tools/bgtoll_inventory.py \
             --source inbox/bgtoll-wim.html \
-            --output work/inventory.json
+            --output work/inventory.json \
+            --stage-output work/inventory.stage.json
           python3 src/tools/zone_verifier.py \
             --source inbox/bgtoll-wim.html \
             --km-points src/data/reference/km_points.json \
-            --output work/verification.json
+            --output work/verification.json \
+            --stage-output work/verification.stage.json
           python3 src/tools/candidate_builder.py \
             --verification work/verification.json \
             --kml inbox/zones-live.kml \
@@ -85,13 +87,15 @@ jobs:
             --output work/candidate.json \
             --bundle-version "${{ steps.version.outputs.version }}" \
             --allow-uncertified-active \
+            --stage-output work/candidate.stage.json \
             --write
 
       - name: Project sections into app zones
         run: |
           python3 src/tools/project_sections.py \
             --candidate work/candidate.json \
-            --output work/candidate-v5.json
+            --output work/candidate-v5.json \
+            --stage-output work/projection.stage.json
 
       - name: Fail closed when there is no section catalogue
         run: |
@@ -111,7 +115,7 @@ jobs:
           print("sections are authoritative; app zones are generated; legacy zones.json is not touched")
           PY
 
-      - name: Publish bundle
+      - name: Publish bundle, manifest and receipt
         if: vars.V5_PUBLISH_ENABLED == 'true'
         run: |
           mkdir -p v5
@@ -120,10 +124,30 @@ jobs:
             --previous v5/zones.json \
             --output-dir v5 \
             --allow-empty-legacy \
+            --receipt \
+            --source-html inbox/bgtoll-wim.html \
+            --kml inbox/zones-live.kml \
+            --km-points src/data/reference/km_points.json \
+            --direction-geometry-evidence src/tests/fixtures/direction-geometry-live-43.json \
+            --inventory work/inventory.json \
+            --verification work/verification.json \
+            --public-input-commit "${{ github.sha }}" \
+            --source-repo "ahaone/avg-speed-zones-dev" \
+            --source-commit "$(git -C src rev-parse HEAD)" \
+            --workflow-run-url "${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             --write
+
+      - name: Verify published bundle and receipt
+        if: vars.V5_PUBLISH_ENABLED == 'true'
+        run: python3 src/tools/verify_bundle.py --root "$PWD" --origin
+
+      - name: Commit and push verified bundle
+        if: vars.V5_PUBLISH_ENABLED == 'true'
+        run: |
           git config user.name "zones-bot"
           git config user.email "bot@avg-speed.local"
-          git add v5/zones.json v5/manifest.json
+          git add v5/zones.json v5/manifest.json v5/receipts v5/RECEIPT.md
+          if [ -d v5/evidence ]; then git add v5/evidence; fi
           if git diff --cached --quiet; then
             echo "No bundle change to commit."
           else
@@ -131,6 +155,17 @@ jobs:
             git push
           fi
 
+      - name: Upload failed receipt artifact
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: v5-receipt-failed
+          path: |
+            v5/receipts
+            v5/RECEIPT.md
+            work/*.stage.json
+          if-no-files-found: ignore
+
       - name: Publishing disabled notice
         if: vars.V5_PUBLISH_ENABLED != 'true'
-        run: echo "V5_PUBLISH_ENABLED is not true; verification ran, publication skipped."
+        run: echo "V5_PUBLISH_ENABLED is not true; verification and publication skipped."
