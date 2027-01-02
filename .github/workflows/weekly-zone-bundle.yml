@@ -1,13 +1,16 @@
 name: weekly-zone-bundle
 
-# Weekly regeneration of zones.json from the live Google MyMaps KML.
-# A heartbeat commit resets GitHub's 60-day clock on every run; the bundle is
-# published only when zone content actually changes.
-# Runs on GitHub's free public-repo minutes — no local machine needed.
+# RETIRED 2027-01-02 (F-0491; owner ruling 2027-01-01 "ONE direction-aware
+# bundle"): the direction-less root zones.json is obsolete and replaced by
+# v5/zones.json. The schedule was removed and the workflow is disabled in
+# GitHub (`gh workflow disable weekly-zone-bundle.yml`). Do NOT re-add a
+# schedule. Manual dispatch is kept for emergency reference only.
+#
+# Original purpose: weekly regeneration of zones.json from the live Google
+# MyMaps KML; a heartbeat commit reset GitHub's 60-day clock on every run and
+# the bundle was published only when zone content actually changed.
 
 on:
-  schedule:
-    - cron: "17 3 * * 1"   # Mondays at 03:17 UTC (scheduled; GitHub may start later)
   workflow_dispatch:
     inputs:
       allow_shrink:
