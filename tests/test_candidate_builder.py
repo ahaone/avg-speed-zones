@@ -613,6 +613,24 @@ class CandidateBuilderTests(unittest.TestCase):
         self.assertEqual(published["directions"]["forward"]["geometry"]["travel_ordered_polyline"], forward_line)
         self.assertEqual(published["directions"]["reverse"]["geometry"]["travel_ordered_polyline"], reverse_line)
 
+    def test_non_paired_quarantined_section_uses_verified_direction_geometry(self) -> None:
+        """Keep verified RIA direction lines on quarantined non-paired sections."""
+        verification, kml, evidence = make_inputs(conflict="KNOWN_CONFLICT_C1")
+        forward_key, reverse_key = _section_direction_keys(verification, "target")
+        forward_line = [[43.0, 23.0], [43.01, 23.0]]
+        reverse_line = [[43.01, 23.001], [43.0, 23.001]]
+        direction_evidence = _direction_evidence({
+            forward_key: _direction_geometry_entry(forward_line, carriageway="1"),
+            reverse_key: _direction_geometry_entry(reverse_line, carriageway="1"),
+        })
+        candidate = _build(verification, kml, evidence, direction_geometry_evidence=direction_evidence)
+        target = next(item for item in candidate["sections"] if item["section_key"] == "target")
+        self.assertEqual(target["release_state"], "QUARANTINED")
+        self.assertIn("KNOWN_CONFLICT_C1", target["reasons"])
+        self.assertEqual(target["directions"]["forward"]["geometry"]["travel_ordered_polyline"], forward_line)
+        self.assertEqual(target["directions"]["reverse"]["geometry"]["travel_ordered_polyline"], reverse_line)
+        self.assertIn("KNOWN_CONFLICT_C1", target["directions"]["forward"]["gate_details"]["reasons"])
+
     def test_single_carriageway_direction_geometry_uses_shared_geometry(self) -> None:
         """Use the verified shared line (forward and reversed) for single-carriageway sections."""
         verification, kml, evidence = make_inputs()

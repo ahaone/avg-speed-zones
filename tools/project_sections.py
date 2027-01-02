@@ -3,7 +3,11 @@
 
 The app's list and tracker are still zone-based. The section catalogue is additive
 metadata. This tool keeps the sections and adds one zone per physical section so the
-v5 app can display all 41 sections without touching the legacy feed.
+v5 app can display the full section inventory without touching the legacy feed.
+
+For sections with no shared line, the zone polyline falls back to the verified
+forward direction's `travel_ordered_polyline`; this is projection-only compatibility
+geometry. App direction-specific lines continue to take precedence over the zone line.
 """
 from __future__ import annotations
 
@@ -58,15 +62,32 @@ def project(candidate: dict) -> dict:
         geometry = section.get("geometry") or {}
         polyline = geometry.get("normalized_polyline") or []
         if len(polyline) < 2:
-            skipped.append(section.get("section_key"))
-            continue
-        forward = (section.get("directions") or {}).get("forward") or {}
+            directions = section.get("directions") or {}
+            forward_geometry = (directions.get("forward") or {}).get("geometry") or {}
+            reverse_geometry = (directions.get("reverse") or {}).get("geometry") or {}
+            forward_line = forward_geometry.get("travel_ordered_polyline") or []
+            reverse_line = reverse_geometry.get("travel_ordered_polyline") or []
+            if (
+                len(forward_line) >= 2
+                and len(reverse_line) >= 2
+                and forward_geometry.get("status") == "VERIFIED"
+                and reverse_geometry.get("status") == "VERIFIED"
+            ):
+                # With no shared line, project the forward travel-ordered line as
+                # the zone fallback; app direction geometry remains authoritative.
+                polyline = forward_line
+            else:
+                skipped.append(section.get("section_key"))
+                continue
+        directions = section.get("directions") or {}
+        forward = directions.get("forward") or {}
         span = section.get("span_m") or forward.get("span_m") or geometry.get("geometry_len_m")
         if not isinstance(span, (int, float)) or span <= 0:
             skipped.append(section.get("section_key"))
             continue
         name = section.get("name_bg") or forward.get("name_bg") or section.get("section_key")
-        limits = project_limits(geometry.get("limit_by_category") or {})
+        raw_limits = geometry.get("limit_by_category") or section.get("limit_by_category") or {}
+        limits = project_limits(raw_limits)
         if not limits:
             skipped.append(section.get("section_key"))
             continue

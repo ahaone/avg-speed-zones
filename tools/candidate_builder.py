@@ -716,12 +716,17 @@ def _direction_record(
     status = official_status
     all_pass = all(value == "PASS" for value in gates.values())
     if allow_uncertified_active:
-        # Owner ruling: table + official chainage + KML geometry is enough for an
-        # advisory. Missing geometry/conflicts remain ACTIVE but visibly under
-        # verification; they are never silently presented as verified.
-        release_state = "ACTIVE" if official_status == "CERTIFIED" else "UNDER_VERIFICATION"
-        if release_state == "ACTIVE" and (chainage_state != "PASS" or length_state != "PASS" or conflict_reasons):
-            reasons.append("ACTIVE_UNDER_VERIFICATION")
+        # C1 is a known length conflict: retain its verified line, but never
+        # promote it into the advisory ACTIVE state while that conflict exists.
+        if "KNOWN_CONFLICT_C1" in conflict_reasons:
+            release_state = "QUARANTINED"
+        else:
+            # Owner ruling: table + official chainage + KML geometry is enough for an
+            # advisory. Missing geometry/conflicts remain ACTIVE but visibly under
+            # verification; they are never silently presented as verified.
+            release_state = "ACTIVE" if official_status == "CERTIFIED" else "UNDER_VERIFICATION"
+            if release_state == "ACTIVE" and (chainage_state != "PASS" or length_state != "PASS" or conflict_reasons):
+                reasons.append("ACTIVE_UNDER_VERIFICATION")
     elif status_conflict or conflict_reasons or any(value == "QUARANTINE" for value in gates.values()):
         release_state = "QUARANTINED"
     elif official_status == "PENDING_VERIFICATION":
@@ -872,7 +877,21 @@ def build_candidate(
     for identity in identities:
         key = identity["section_key"]
         matches = lines_by_section.get(key, [])
+        source_section = identity["section"]
         section_issues = list(issues_by_section.get(key, []))
+        if direction_evidence_parsed is not None and "KNOWN_CONFLICT_C1" in (source_section.get("reasons") or []):
+            c1_geometry_keys = [record["direction_key"] for record in identity["directions"]]
+            c1_entries = [
+                direction_evidence_parsed["directions"].get(direction_key)
+                for direction_key in c1_geometry_keys
+            ] if direction_evidence_parsed is not None else []
+            if len(c1_entries) != 2 or any(entry is None for entry in c1_entries):
+                raise CandidateError(f"verified C1 evidence pair missing for {key}")
+            if any(entry.get("status") != "VERIFIED" for entry in c1_entries):
+                raise CandidateError(f"C1 evidence pair is not verified for {key}")
+            # Keep the mismatched KML line in inventory, but it is not geometry for C1.
+            # The verified RIA direction pair is the only accepted C1 geometry source.
+            matches = []
         line: dict[str, Any] | None = None
         geometry: dict[str, Any] | None = None
         if len(matches) > 1:
@@ -912,6 +931,25 @@ def build_candidate(
         else:
             section_issues.append("MISSING_OR_AMBIGUOUS_GEOMETRY_LINE")
 
+        if identity["road_code"] == "1" and "KNOWN_CONFLICT_C1" in (source_section.get("reasons") or []):
+            section_issues = [issue for issue in section_issues if issue not in {"ENDPOINT_OUTSIDE_MATCH_TOLERANCE", "MISSING_OR_AMBIGUOUS_GEOMETRY_LINE"}]
+            section_issues.append("KNOWN_CONFLICT_C1")
+        source_line = line or next((
+            item for item in parsed["lines"]
+            if item.get("road_code") == identity["road_code"] and _name_matches(item, identity)
+        ), None)
+        if source_line is None:
+            # Some no-shared sections have no coordinate-matched KML line; speed
+            # limits are road-level metadata, so retain the first same-road KML limit.
+            source_line = next((
+                item for item in parsed["lines"]
+                if item.get("road_code") == identity["road_code"] and item.get("description")
+            ), None)
+        section_limit_by_category = (
+            geometry.get("limit_by_category")
+            if geometry is not None and geometry.get("limit_by_category")
+            else _parse_limits(source_line["description"]) if source_line is not None else {}
+        )
         if identity["coordinate_conflict"]:
             section_issues.append("RECIPROCAL_ENDPOINT_COORDINATES_DISAGREE")
         if not identity["orientation_proven"]:
@@ -923,7 +961,6 @@ def build_candidate(
                 reason for reason in source_reasons
                 if reason in {"KNOWN_CONFLICT_C1", "KNOWN_CONFLICT_C2"}
             )
-
         named_directions = _initial_direction_names(identity)
         if set(named_directions) != {"forward", "reverse"}:
             section_issues.append("OFFICIAL_DIRECTION_MAPPING_UNPROVEN")
@@ -952,16 +989,23 @@ def build_candidate(
                         )
                 else:
                     section_issues.append("DIRECTION_GEOMETRY_UNVERIFIED")
-            else:
-                if len(present) == 2 and not all(
-                    present[name][1].get("status") == "VERIFIED" for name in ("forward", "reverse")
-                ):
-                    section_issues.append("DIRECTION_GEOMETRY_UNVERIFIED")
-                elif geometry is not None and geometry.get("orientation_status") == "PROVEN_LOW_TO_HIGH":
-                    for direction_name in ("forward", "reverse"):
-                        direction_geometry_by_name[direction_name] = _shared_direction_geometry(
-                            geometry, direction_name, kml_sha256
-                        )
+            elif len(present) == 2 and all(
+                present[name][1].get("status") == "VERIFIED" for name in ("forward", "reverse")
+            ) and identity["road_code"] == "1" and "KNOWN_CONFLICT_C1" in (identity["section"].get("reasons") or []):
+                # C1's verified RIA pair remains attached despite its separate length conflict.
+                for direction_name in ("forward", "reverse"):
+                    direction_geometry_by_name[direction_name] = _direction_geometry_from_evidence(
+                        present[direction_name][1], evidence_source
+                    )
+            elif len(present) == 2 and not all(
+                present[name][1].get("status") == "VERIFIED" for name in ("forward", "reverse")
+            ):
+                section_issues.append("DIRECTION_GEOMETRY_UNVERIFIED")
+            elif geometry is not None and geometry.get("orientation_status") == "PROVEN_LOW_TO_HIGH":
+                for direction_name in ("forward", "reverse"):
+                    direction_geometry_by_name[direction_name] = _shared_direction_geometry(
+                        geometry, direction_name, kml_sha256
+                    )
         direction_records: dict[str, dict[str, Any]] = {}
         for direction_name in ("forward", "reverse"):
             record = named_directions.get(direction_name)
@@ -978,7 +1022,10 @@ def build_candidate(
             )
 
         direction_states = [item["release_state"] for item in direction_records.values()]
-        if any(state == "QUARANTINED" for state in direction_states):
+        if "KNOWN_CONFLICT_C1" in section_issues:
+            section_release = "QUARANTINED"
+            section_status = "QUARANTINE"
+        elif any(state == "QUARANTINED" for state in direction_states):
             section_release = "QUARANTINED"
             section_status = "QUARANTINE"
         elif len(direction_records) != 2 or any(state != "ACTIVE" for state in direction_states):
@@ -1008,6 +1055,7 @@ def build_candidate(
             "span_m": section_source.get("declared_span_m"),
             "geometry_len_m": geometry.get("geometry_len_m") if geometry else None,
             "geometry": geometry,
+            "limit_by_category": section_limit_by_category,
             "directions": direction_records,
             "evidence": {
                 "phase2_section": {
